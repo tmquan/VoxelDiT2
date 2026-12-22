@@ -20,7 +20,7 @@ mirrors the task. `from voxeldit2 import VoxelDiT2` remains the public model imp
 
 ## Environment setup
 
-Run the commands from the project root in Bash. `PYTHONPATH="$(pwd)"` makes
+Run the commands from the project root in Bash or Fish 4. `PYTHONPATH="$(pwd)"` makes
 the local package available to each worker without an editable install.
 Skip environment creation if `voxel` already exists.
 
@@ -78,21 +78,32 @@ python scripts/train.py --config configs/iso4nm_cpt.yaml \
 
 ### Full CPT: 8 GPUs, 100,000 steps
 
-`CUDA_VISIBLE_DEVICES` selects GPUs 0–7. `torchrun` starts one worker per GPU.
+Use the same command to start or resume. `--resume` loads `outputs/cpt/last.pt`
+if present. A missing or empty output directory starts at step 1 with the
+configured initializer. A nonempty directory without a checkpoint stops the run.
+
+`torchrun` starts one worker per GPU. Rank zero shows PyTorch Lightning's
+`RichProgressBar` for training and validation. Keep stderr attached to the
+terminal: `>> cpt.log` appends plain status lines to the log and leaves the
+live display and errors in tmux. Omit the redirection to see both in tmux.
 
 ```bash
 conda activate voxel
-set -o pipefail
 
 CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 OMP_NUM_THREADS=2 \
 PYTHONPATH="$(pwd)" \
 torchrun --standalone --nproc-per-node=8 scripts/train.py \
-  --config configs/iso4nm_cpt.yaml 2>&1 | tee -a cpt.log
+  --config configs/iso4nm_cpt.yaml --resume >> cpt.log
 ```
 
-Detach with `Ctrl-b d`; reattach with `tmux attach -t voxel-cpt`.
+The bar shows the absolute step, current rank-zero loss, native MAE and
+learning rate. Each Lightning epoch ends at the next validation boundary;
+the validation bar counts dataset groups. The log and TensorBoard retain
+the averages across workers. Redirecting both streams disables live updates.
+
+Detach without stopping training with `Ctrl-b d`; reattach with `tmux attach -t voxel-cpt`.
 For a single GPU, select `CUDA_VISIBLE_DEVICES="0"` and replace
 `torchrun --standalone --nproc-per-node=8` with `python`.
 
@@ -131,24 +142,16 @@ input manifest. Only one job can write a run directory at a time. Nonfinite
 loss, validation metrics, weights or optimizer state stop the workers before
 the last good checkpoint is replaced.
 
+The first loss is printed **before** the first save. Wait for
+`Saved outputs/cpt/last.pt at step 1` in `cpt.log` before stopping. `last.pt.tmp` is
+not a checkpoint. If the first save was interrupted and the directory still
+contains the matching `config.yaml` but no `last.pt`, repeat the command
+**without** `--resume` to restart at step 1. This cannot overwrite `last.pt`.
+
 Resume with the original `output=...`, GPU count, data and training settings.
 The trainer rejects a different `val_diffusion_steps` to keep TensorBoard
-curves comparable. The original initializer is not needed:
-
-```bash
-conda activate voxel
-set -o pipefail
-
-CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-OMP_NUM_THREADS=2 \
-PYTHONPATH="$(pwd)" \
-torchrun --standalone --nproc-per-node=8 scripts/train.py \
-  --config configs/iso4nm_cpt.yaml --resume 2>&1 | tee -a cpt.log
-```
-
-If interrupted before the first checkpoint, repeat the original command without
-`--resume`. Use a new `output=...` for different settings. Checkpoints from
+curves comparable. The original initializer is not needed to load a checkpoint.
+Use a new `output=...` for different settings. Checkpoints from
 before configurable validation require `val_diffusion_steps=1` to resume.
 Resume also requires a matching data manifest. Inference does not require a
 manifest, but the model architecture and weights must be compatible and the

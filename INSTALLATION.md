@@ -10,6 +10,8 @@ The output filesystem must support file locking and hard links.
 
 Skip `conda create` if `voxel` already exists. Install the CUDA build separately
 so the CUDA wheel index does not select versions of unrelated packages.
+For an existing environment, rerun the requirements install to pick up
+PyTorch Lightning and Rich for the terminal progress bars.
 Building `h5py` from source needs HDF5, a C compiler and `pkg-config`.
 
 ```bash
@@ -46,8 +48,10 @@ The loader expects a PyTorch `state_dict` with `ema_denoiser.*` tensors.
 It adapts the RGB input and output weights to grayscale voxel patches and
 checks the transformer weights strictly. It never downloads a model.
 
-`init=null` explicitly starts from random weights. `--resume` instead loads
+`init=null` explicitly requests random weights for a new run. `--resume` loads
 the full training state from `<output>/last.pt` (default: `outputs/cpt/last.pt`).
+It starts a new run only when the output directory is missing or empty.
+See [checkpoint recovery](README.md#checkpoints-and-resume) for interrupted saves.
 
 ## 3. Verify before launching
 

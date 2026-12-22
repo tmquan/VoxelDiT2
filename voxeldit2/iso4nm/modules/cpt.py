@@ -3,15 +3,20 @@
 import fcntl
 import math
 import os
+import sys
 import time
 from contextlib import ExitStack
+from functools import partial
 from itertools import chain
 from pathlib import Path
 
+import pytorch_lightning as pl
 import torch
 import torch.distributed as dist
 from omegaconf import OmegaConf
-from torch.nn.parallel import DistributedDataParallel
+from pytorch_lightning.callbacks import RichProgressBar
+from pytorch_lightning.callbacks.progress.rich_progress import RichProgressBarTheme
+from pytorch_lightning.strategies import DDPStrategy
 from torch.utils.data import DataLoader
 
 from ..callbacks import log_training, log_validation
@@ -45,44 +50,6 @@ def _learning_rate(step, peak, warmup, schedule_steps):
     progress = max(0, step - warmup) / max(1, schedule_steps - warmup)
     warm = min(1.0, step / max(1, warmup))
     return peak * warm * (0.55 + 0.45 * math.cos(math.pi * progress))
-
-
-@torch.no_grad()
-def validate(model, dataset, rank, device, writer, step, *, diffusion_steps):
-    model.eval()
-    if rank == 0:
-        print(f"step={step} validation: {diffusion_steps} diffusion steps per volume", flush=True)
-    world = dist.get_world_size() if dist.is_initialized() else 1
-    for i, (name, _, _) in enumerate(dataset.groups):
-        indices = dataset.validation_indices(i)
-        scores = torch.zeros(len(indices), 7, device=device)
-        for view in range(rank, len(indices), world):
-            _, raw, spacing, observed = dataset[indices[view]]
-            raw = raw.to(device)
-            x1 = observation(raw, spacing, observed, dataset.side)
-            pred = reconstruct(model, x1, observed, steps=diffusion_steps)
-            metrics = reconstruction_metrics(x1, pred, raw, spacing)
-            # Also exercise export conditions: no synthetic degradation or forward noise.
-            native_input = resample(raw, spacing, FINE, (dataset.side,) * 3)
-            y, target = measured(
-                reconstruct(model, native_input, spacing, steps=diffusion_steps), raw, spacing
-            )
-            metrics["native_input/mae"] = (y - target).abs().mean()
-            scores[view] = torch.stack(list(metrics.values()))
-            if view == 0 and writer:
-                panel = x1, pred
-        if dist.is_initialized():
-            dist.all_reduce(scores)
-        if not torch.isfinite(scores).all():
-            raise FloatingPointError(f"Non-finite validation metrics for {name} at step {step}")
-        if writer:
-            row = dict(zip(metrics, scores.mean(0).tolist(), strict=True))
-            log_validation(writer, step, name, row, *panel)
-            print(
-                f"step={step} {name} native " + " ".join(f"{k}={v:.4f}" for k, v in row.items()),
-                flush=True,
-            )
-    model.train()
 
 
 def train(cfg, device, rank, world, resume):
@@ -121,146 +88,246 @@ def train(cfg, device, rank, world, resume):
                 )
             if rank == 0 and not resume:
                 print(f"--resume: {out} is empty; starting a new run at step 1.", flush=True)
-        _fit(cfg, device, rank, world, last, resume, run)
-
-
-def _fit(cfg, device, rank, world, last, resume, run):
-    torch.manual_seed(cfg["seed"])
-    train_set, val_set = Crops(cfg, True), Crops(cfg, False)
-    manifest = {"train": list(train_set.manifest.items()), "val": list(val_set.manifest.items())}
-    start = 0
-    schedule_steps = cfg["steps"]
-    if resume:
-        state = torch.load(last, weights_only=True, mmap=True, map_location="cpu")
-        if state.get("manifest") != manifest:
-            raise ValueError("Missing or changed input manifest; cannot safely resume this run")
-        for key in ("model", "crop", "batch_size", "seed", "datasets", "lr", "warmup"):
-            if cfg[key] != state["config"][key]:
-                raise ValueError(f"Resume config changed: {key}")
-        # Checkpoints from before the sampler was configurable always used one step.
-        saved_steps = state["config"].get("val_diffusion_steps", 1)
-        if cfg["val_diffusion_steps"] != saved_steps:
-            raise ValueError(
-                f"Resume requires val_diffusion_steps={saved_steps} to keep validation comparable"
-            )
-        if state["world"] != world:
-            raise ValueError("Resume with the original number of workers/GPU ranks")
-        cfg = {**cfg, "init": state["config"]["init"]}
-        schedule_steps = state.get("schedule_steps", state["config"]["steps"])
-        start = state["step"]
-        if start >= cfg["steps"]:
-            raise ValueError(f"Already at step {start}; increase steps=... to continue")
-    model = VoxelDiT2(**cfg["model"])
-    if resume:
-        model.load_state_dict(state["model"])
+        torch.manual_seed(cfg["seed"])
+        module = VoxelDiT2CPTModule(cfg, rank, world, last, resume)
         if rank == 0:
-            print(f"Resuming {last} at step {start}", flush=True)
-    elif rank == 0:
-        source = "scratch" if cfg["init"] is None else load_pixeldit2(model, cfg["init"])
-        print(f"Initialization: {source}", flush=True)
-    model.to(device)
-    distributed = (
-        DistributedDataParallel(model, gradient_as_bucket_view=True) if world > 1 else model
-    )
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg["lr"], betas=(0.9, 0.99), fused=device.type == "cuda"
-    )
-    if resume:
-        optimizer.load_state_dict(state["optimizer"])
-        del state
-    writer = None
-    if rank == 0:
-        from torch.utils.tensorboard import SummaryWriter
+            from torch.utils.tensorboard import SummaryWriter
 
-        out = last.parent
-        purge = start + 1 if (out / "config.yaml").exists() else None
-        OmegaConf.save(cfg, out / "config.yaml")
-        writer = run.enter_context(SummaryWriter(str(out), purge_step=purge))
-        print(
-            f"VoxelDiT2 CPT | {sum(p.numel() for p in model.parameters()):,} parameters | "
-            f"{cfg['crop']}³ | {world} ranks × {cfg['batch_size']} crops | {out}",
-            flush=True,
+            purge = module.start + 1 if (out / "config.yaml").exists() else None
+            OmegaConf.save(module.cfg, out / "config.yaml")
+            module.writer = run.enter_context(SummaryWriter(str(out), purge_step=purge))
+            print(
+                f"VoxelDiT2 CPT | {sum(p.numel() for p in module.parameters()):,} parameters | "
+                f"{cfg['crop']}³ | {world} ranks × {cfg['batch_size']} crops | {out}",
+                flush=True,
+            )
+
+        bar = RichProgressBar(
+            theme=RichProgressBarTheme(metrics_format=".6g"),
+            console_kwargs={"stderr": not sys.stdout.isatty()},
         )
-    indices = range(world * start + rank, world * cfg["steps"], world)
-    batches = DataLoader(
-        train_set,
-        sampler=indices,
-        batch_size=None,
-        num_workers=cfg["workers"],
-        pin_memory=device.type == "cuda",
-    )
-    last_log, clock = start, time.monotonic()
-    stats = torch.zeros(3, device=device)
-    for step, (_, raw, spacing, observed) in enumerate(batches, start + 1):
-        lr = _learning_rate(step, cfg["lr"], cfg["warmup"], schedule_steps)
+        if not (sys.stdout.isatty() or sys.stderr.isatty()):
+            bar.disable()
+        devices = int(os.environ.get("LOCAL_WORLD_SIZE", world))
+        interval = cfg["eval_every"]
+        trainer = pl.Trainer(
+            accelerator=device.type,
+            devices=devices,
+            num_nodes=world // devices,
+            strategy=DDPStrategy(gradient_as_bucket_view=True) if world > 1 else "auto",
+            callbacks=[bar],
+            max_epochs=math.ceil(cfg["steps"] / interval) - module.start // interval,
+            reload_dataloaders_every_n_epochs=1,
+            use_distributed_sampler=False,
+            num_sanity_val_steps=0,
+            enable_checkpointing=False,
+            enable_model_summary=False,
+            logger=False,
+        )
+        trainer.fit(module)
+
+
+class VoxelDiT2CPTModule(pl.LightningModule):
+    """One Lightning epoch ends at the next absolute validation step."""
+
+    def __init__(self, cfg, rank, world, last, resume):
+        super().__init__()
+        self.automatic_optimization = False
+        self.train_set, self.val_set = Crops(cfg, True), Crops(cfg, False)
+        self.manifest = {
+            "train": list(self.train_set.manifest.items()),
+            "val": list(self.val_set.manifest.items()),
+        }
+        self.last = last
+        self.writer = None
+        # Rich redirects print() during live updates. Keep redirected stdout plain for cpt.log.
+        self.report = partial(print, file=None if sys.stdout.isatty() else sys.stdout, flush=True)
+        self.start = 0
+        self.schedule_steps = cfg["steps"]
+        self.optimizer_state = None
+        if resume:
+            state = torch.load(last, weights_only=True, mmap=True, map_location="cpu")
+            if state.get("manifest") != self.manifest:
+                raise ValueError("Missing or changed input manifest; cannot safely resume this run")
+            for key in ("model", "crop", "batch_size", "seed", "datasets", "lr", "warmup"):
+                if cfg[key] != state["config"][key]:
+                    raise ValueError(f"Resume config changed: {key}")
+            # Checkpoints from before the sampler was configurable always used one step.
+            saved_steps = state["config"].get("val_diffusion_steps", 1)
+            if cfg["val_diffusion_steps"] != saved_steps:
+                raise ValueError(
+                    f"Resume requires val_diffusion_steps={saved_steps} to keep validation comparable"
+                )
+            if state["world"] != world:
+                raise ValueError("Resume with the original number of workers/GPU ranks")
+            cfg = {**cfg, "init": state["config"]["init"]}
+            self.schedule_steps = state.get("schedule_steps", state["config"]["steps"])
+            self.start = state["step"]
+            if self.start >= cfg["steps"]:
+                raise ValueError(f"Already at step {self.start}; increase steps=... to continue")
+            self.optimizer_state = state["optimizer"]
+        self.cfg = cfg
+        self.model = VoxelDiT2(**cfg["model"])
+        if resume:
+            self.model.load_state_dict(state["model"])
+            if rank == 0:
+                self.report(f"Resuming {last} at step {self.start}")
+        elif rank == 0:
+            source = "scratch" if cfg["init"] is None else load_pixeldit2(self.model, cfg["init"])
+            self.report(f"Initialization: {source}")
+
+    @property
+    def step(self):
+        return self.start + self.global_step
+
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.cfg["lr"],
+            betas=(0.9, 0.99),
+            fused=self.device.type == "cuda",
+        )
+        if self.optimizer_state is not None:
+            optimizer.load_state_dict(self.optimizer_state)
+            self.optimizer_state = None
+        return optimizer
+
+    def train_dataloader(self):
+        world = self.trainer.world_size
+        interval = self.cfg["eval_every"]
+        stop = min((self.step // interval + 1) * interval, self.cfg["steps"])
+        return DataLoader(
+            self.train_set,
+            sampler=range(world * self.step + self.global_rank, world * stop, world),
+            batch_size=None,
+            num_workers=self.cfg["workers"],
+            pin_memory=self.device.type == "cuda",
+        )
+
+    def val_dataloader(self):
+        # Each rank handles its own views of the same group before the score reduction.
+        return DataLoader(range(len(self.val_set.groups)), batch_size=None)
+
+    def on_train_start(self):
+        self.last_log, self.clock = self.start, time.monotonic()
+        self.stats = torch.zeros(3, device=self.device)
+
+    def training_step(self, batch, batch_idx):
+        _, raw, spacing, observed = batch
+        cfg, step = self.cfg, self.step + 1
+        lr = _learning_rate(step, cfg["lr"], cfg["warmup"], self.schedule_steps)
+        optimizer = self.optimizers()
         optimizer.param_groups[0]["lr"] = lr
         optimizer.zero_grad(set_to_none=True)
         loss, mae, seam = flow_loss(
-            distributed,
-            raw.to(device, non_blocking=True),
+            self.model,
+            raw,
             spacing,
             observed,
             cfg["crop"],
-            model.patch,
-            cfg["seed"] + (step - 1) * world + rank,
+            self.model.patch,
+            cfg["seed"] + (step - 1) * self.trainer.world_size + self.global_rank,
         )
-        _require_finite((loss,), device, f"loss at step {step}")
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        _require_finite((loss,), self.device, f"loss at step {step}")
+        self.manual_backward(loss)
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
-        stats += torch.stack((loss.detach(), mae, seam))
-        final = step == cfg["steps"]
-        if final or step == start + 1 or step % cfg["log_every"] == 0:
-            values = average(stats / (step - last_log)).tolist()
-            elapsed = (time.monotonic() - clock) / (step - last_log)
-            if writer:
-                log_training(writer, step, values, lr)
-                print(
+        if self.trainer.progress_bar_callback.is_enabled:
+            self.log_dict(
+                {"step": step, "loss": loss.detach(), "native_mae": mae, "lr": lr},
+                prog_bar=True,
+                logger=False,
+                rank_zero_only=True,
+                batch_size=len(raw),
+            )
+        self.stats += torch.stack((loss.detach(), mae, seam))
+        if step == cfg["steps"] or step == self.start + 1 or step % cfg["log_every"] == 0:
+            values = average(self.stats / (step - self.last_log)).tolist()
+            elapsed = (time.monotonic() - self.clock) / (step - self.last_log)
+            if self.writer:
+                log_training(self.writer, step, values, lr)
+                self.report(
                     f"step={step}/{cfg['steps']} loss={values[0]:.6f} native_mae={values[1]:.5f}"
-                    f" lr={lr:.3g} {elapsed:.2f}s/step",
-                    flush=True,
+                    f" lr={lr:.3g} {elapsed:.2f}s/step"
                 )
-            stats.zero_()
-            last_log, clock = step, time.monotonic()
-        if final or step % cfg["eval_every"] == 0:
-            validate(
-                model,
-                val_set,
-                rank,
-                device,
-                writer,
-                step,
-                diffusion_steps=cfg["val_diffusion_steps"],
+            self.stats.zero_()
+            self.last_log, self.clock = step, time.monotonic()
+
+    def validation_step(self, batch, batch_idx):
+        dataset, step = self.val_set, self.step
+        diffusion_steps = self.cfg["val_diffusion_steps"]
+        if self.writer and batch_idx == 0:
+            self.report(f"step={step} validation: {diffusion_steps} diffusion steps per volume")
+        name = dataset.groups[batch][0]
+        indices = dataset.validation_indices(batch)
+        scores = torch.zeros(len(indices), 7, device=self.device)
+        for view in range(self.global_rank, len(indices), self.trainer.world_size):
+            _, raw, spacing, observed = dataset[indices[view]]
+            raw = raw.to(self.device)
+            x1 = observation(raw, spacing, observed, dataset.side)
+            pred = reconstruct(self.model, x1, observed, steps=diffusion_steps)
+            metrics = reconstruction_metrics(x1, pred, raw, spacing)
+            # Also exercise export conditions: no synthetic degradation or forward noise.
+            native_input = resample(raw, spacing, FINE, (dataset.side,) * 3)
+            y, target = measured(
+                reconstruct(self.model, native_input, spacing, steps=diffusion_steps), raw, spacing
             )
-        if step == 1 or final or step % cfg["save_every"] == 0:
-            moments = (
-                value
-                for slot in optimizer.state.values()
-                for value in slot.values()
-                if torch.is_tensor(value)
+            metrics["native_input/mae"] = (y - target).abs().mean()
+            scores[view] = torch.stack(list(metrics.values()))
+            if view == 0 and self.writer:
+                panel = x1, pred
+        if dist.is_initialized():
+            dist.all_reduce(scores)
+        if not torch.isfinite(scores).all():
+            raise FloatingPointError(f"Non-finite validation metrics for {name} at step {step}")
+        if self.writer:
+            row = dict(zip(metrics, scores.mean(0).tolist(), strict=True))
+            log_validation(self.writer, step, name, row, *panel)
+            self.report(
+                f"step={step} {name} native " + " ".join(f"{k}={v:.4f}" for k, v in row.items())
             )
-            _require_finite(
-                chain(model.state_dict().values(), moments),
-                device,
-                f"training state at step {step}",
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        if not self.trainer.is_last_batch:
+            self._save_if_due()
+
+    def on_train_epoch_end(self):
+        # Never publish an interval's last step before validation succeeds.
+        self._save_if_due()
+
+    def _save_if_due(self):
+        step = self.step
+        if step not in (1, self.cfg["steps"]) and step % self.cfg["save_every"]:
+            return
+        optimizer = self.optimizers(use_pl_optimizer=False)
+        moments = (
+            value
+            for slot in optimizer.state.values()
+            for value in slot.values()
+            if torch.is_tensor(value)
+        )
+        _require_finite(
+            chain(self.model.state_dict().values(), moments),
+            self.device,
+            f"training state at step {step}",
+        )
+        if self.writer:
+            temp = self.last.with_suffix(".pt.tmp")
+            self.report(f"Saving {self.last} at step {step}...")
+            torch.save(
+                {
+                    "step": step,
+                    "schedule_steps": self.schedule_steps,
+                    "world": self.trainer.world_size,
+                    "config": self.cfg,
+                    "manifest": self.manifest,
+                    "model": self.model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                },
+                temp,
             )
-            if writer:
-                temp = last.with_suffix(".pt.tmp")
-                print(f"Saving {last} at step {step}...", flush=True)
-                torch.save(
-                    {
-                        "step": step,
-                        "schedule_steps": schedule_steps,
-                        "world": world,
-                        "config": cfg,
-                        "manifest": manifest,
-                        "model": model.state_dict(),
-                        "optimizer": optimizer.state_dict(),
-                    },
-                    temp,
-                )
-                temp.replace(last)
-                writer.flush()
-                print(f"Saved {last} at step {step}", flush=True)
-            if world > 1:
-                dist.barrier()
+            temp.replace(self.last)
+            self.writer.flush()
+            self.report(f"Saved {self.last} at step {step}")
+        if self.trainer.world_size > 1:
+            dist.barrier()

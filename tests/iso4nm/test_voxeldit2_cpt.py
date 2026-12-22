@@ -1,11 +1,13 @@
 import fcntl
 import os
+import sys
 
 import h5py
 import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from pytorch_lightning.callbacks import RichProgressBar
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from voxeldit2 import VoxelDiT2
@@ -220,16 +222,50 @@ def test_preflight_and_validation_use_identical_fixed_views(cfg, monkeypatch):
     check_inputs(cfg)
     assert visited == list(range(8))
     visited.clear()
-    cpt.validate(
-        VoxelDiT2(**cfg["model"]),
-        Crops(cfg, False),
-        0,
-        torch.device("cpu"),
-        None,
-        1,
-        diffusion_steps=cfg["val_diffusion_steps"],
-    )
+    train(cfg, torch.device("cpu"), 0, 1, False)
     assert visited == list(range(8))
+
+
+def test_lightning_rich_bar_keeps_redirected_stdout_plain(cfg, monkeypatch, capsys):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLUMNS", "180")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    # Render even the single validation batch before Lightning hides its row.
+    refresh = RichProgressBar.refresh
+    monkeypatch.setattr(
+        RichProgressBar, "refresh", lambda self, hard=False: refresh(self, hard=True)
+    )
+    train(cfg, torch.device("cpu"), 0, 1, False)
+    log, display = capsys.readouterr()
+    assert "Epoch" in display and "Validation" in display
+    assert "loss:" in display and "native_mae:" in display and "lr:" in display
+    assert "step=1/1" in log and "Saved " in log
+    assert "\x1b" not in log and "Epoch" not in log
+
+
+def test_resume_mid_epoch_keeps_absolute_crops_validation_and_saves(cfg, monkeypatch, capsys):
+    indices = []
+    get_item = Crops.__getitem__
+
+    def record(self, index):
+        if self.training:
+            indices.append(index)
+        return get_item(self, index)
+
+    monkeypatch.setattr(Crops, "__getitem__", record)
+    cfg.update(eval_every=2, save_every=3)
+    train(cfg, torch.device("cpu"), 0, 1, False)
+    train({**cfg, "steps": 5}, torch.device("cpu"), 0, 1, True)
+    assert indices == list(range(5))
+    events = EventAccumulator(cfg["output"]).Reload()
+    assert [e.step for e in events.Scalars("val/EM/native_input/mae")] == [1, 2, 4, 5]
+    log, display = capsys.readouterr()
+    assert [line.split()[-1] for line in log.splitlines() if line.startswith("Saved ")] == [
+        "1",
+        "3",
+        "5",
+    ]
+    assert "\x1b" not in log and "Epoch" not in display
 
 
 @pytest.mark.parametrize("steps", [35, 3])
