@@ -16,16 +16,21 @@ from .iso4nm.modules import train
 
 
 def load_config(path, overrides):
+    explicit_scratch = False
     for item in overrides:
         key, _, value = item.partition("=")
         if not key.strip() or value.strip() in ("", "~"):
             raise ValueError(f"Expected key=value, got {item!r}. Use init=null for scratch.")
+        if key == "init":
+            explicit_scratch = value == "null"
     config = OmegaConf.load(path)
     config.setdefault("val_diffusion_steps", 35)
     OmegaConf.set_struct(config, True)
-    cfg = OmegaConf.to_container(
-        OmegaConf.merge(config, OmegaConf.from_dotlist(overrides)), resolve=True
-    )
+    cli = OmegaConf.from_dotlist(overrides)
+    cfg = OmegaConf.to_container(OmegaConf.merge(config, cli), resolve=True)
+    # YAML treats a comment-only value such as init=#weights.ckpt as null.
+    if "init" in cli and cfg["init"] is None and not explicit_scratch:
+        raise ValueError("Expected a checkpoint path or explicit init=null for scratch training")
     for key in (
         "crop",
         "steps",
@@ -91,7 +96,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/iso4nm_cpt.yaml")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--resume", action="store_true", help="Resume output/last.pt")
+    mode.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from <output>/last.pt (default: outputs/cpt/last.pt). "
+        "Start a new run only if the output directory is missing or empty.",
+    )
     mode.add_argument(
         "--check", action="store_true", help="Verify local weights and data, then exit"
     )

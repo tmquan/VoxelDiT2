@@ -17,18 +17,18 @@ conda create -y -n voxel python=3.15 pip hdf5 pkgconfig
 conda activate voxel
 python -m pip install uv==0.14.0
 
-"$CONDA_PREFIX/bin/uv" pip install --python "$CONDA_PREFIX/bin/python" \
+python -m uv pip install --python "$CONDA_PREFIX/bin/python" \
   --index https://download.pytorch.org/whl/cu134 torch==2.15.0+cu134
-HDF5_DIR="$CONDA_PREFIX" "$CONDA_PREFIX/bin/uv" pip install \
-  --python "$CONDA_PREFIX/bin/python" -r requirements.txt
-"$CONDA_PREFIX/bin/uv" pip check --python "$CONDA_PREFIX/bin/python"
+HDF5_DIR="$CONDA_PREFIX" python -m uv pip install --python "$CONDA_PREFIX/bin/python" \
+  -r requirements.txt
+python -m uv pip check --python "$CONDA_PREFIX/bin/python"
 ```
 
 Optional: run the CPU tests. They generate small temporary volumes and do
 not require any real data, model weights or network access.
 
 ```bash
-"$CONDA_PREFIX/bin/uv" pip install --python "$CONDA_PREFIX/bin/python" pytest==9.2.0
+python -m uv pip install --python "$CONDA_PREFIX/bin/python" pytest==9.2.0
 OMP_NUM_THREADS=2 python -m pytest -q
 ```
 
@@ -47,7 +47,7 @@ It adapts the RGB input and output weights to grayscale voxel patches and
 checks the transformer weights strictly. It never downloads a model.
 
 `init=null` explicitly starts from random weights. `--resume` instead loads
-the full training state from `output/last.pt`.
+the full training state from `<output>/last.pt` (default: `outputs/cpt/last.pt`).
 
 ## 3. Verify before launching
 

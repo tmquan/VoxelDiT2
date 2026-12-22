@@ -28,9 +28,11 @@ Skip environment creation if `voxel` already exists.
 conda create -y -n voxel python=3.15 pip hdf5 pkgconfig
 conda activate voxel
 
-pip install uv==0.14.0
-uv pip install --index https://download.pytorch.org/whl/cu134 torch==2.15.0+cu134
-HDF5_DIR="$CONDA_PREFIX" uv pip install -r requirements.txt
+python -m pip install uv==0.14.0
+python -m uv pip install --python "$CONDA_PREFIX/bin/python" \
+  --index https://download.pytorch.org/whl/cu134 torch==2.15.0+cu134
+HDF5_DIR="$CONDA_PREFIX" python -m uv pip install --python "$CONDA_PREFIX/bin/python" \
+  -r requirements.txt
 ```
 
 Supply the [raw volumes](docs/DATASETS.md) under `data/` and the local
@@ -59,17 +61,30 @@ usable training crop from every source and replays all fixed validation crops.
 For the default run, confirm 16 training volumes, 4 validation volumes and
 8 visible CUDA devices before continuing.
 
+### Optional smoke test: 1 GPU, 2 training steps
+
+This runs training, validation and checkpointing in a separate directory.
+Use a fresh `output` path if `outputs/check` already contains a checkpoint.
+
+```bash
+conda activate voxel
+
+CUDA_VISIBLE_DEVICES="0" \
+OMP_NUM_THREADS=2 \
+PYTHONPATH="$(pwd)" \
+python scripts/train.py --config configs/iso4nm_cpt.yaml \
+  steps=2 val_diffusion_steps=1 output=outputs/check
+```
+
 ### Full CPT: 8 GPUs, 100,000 steps
 
 `CUDA_VISIBLE_DEVICES` selects GPUs 0–7. `torchrun` starts one worker per GPU.
-The trainer uses local weights, so `HF_HUB_DISABLE_XET` is optional.
 
 ```bash
 conda activate voxel
 set -o pipefail
 
 CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
-HF_HUB_DISABLE_XET=1 \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 OMP_NUM_THREADS=2 \
 PYTHONPATH="$(pwd)" \
@@ -92,8 +107,8 @@ Global batch size on eight GPUs is 16.
 
 Validation runs every 500 training steps and at the end. Each validation
 volume uses **35 reverse diffusion steps** (`val_diffusion_steps=35`).
-For a quick smoke test, add `val_diffusion_steps=1` before `2>&1`.
-This changes reconstruction cost, not the validation interval (`eval_every`).
+Changing `val_diffusion_steps` can affect validation time and scores. It
+does not change the training length (`steps`) or validation interval (`eval_every`).
 
 Each diffusion step uses the same transformer to refine 120³ → 240³ → 480³
 (27,000 fine tokens) or 60³ → 120³ → 240³ (3,375 fine tokens). The 60³ and
@@ -103,26 +118,28 @@ Use `model.ar=false output=outputs/single` for the single-scale baseline.
 Custom attention heads need at least 8 channels per head, divisible by 4,
 so the position encoding covers all three axes.
 For nondefault paths, append `data_root=/path/to/data init=/path/to/model.ckpt`
-to **both** commands before any redirection. Only `init=null` requests scratch training.
+to the check and each fresh training command before any redirection.
+Only the literal `init=null` override requests scratch training.
 
 ### Checkpoints and resume
 
-The first step, every 1,000 steps and the final step save `outputs/cpt/last.pt`.
+The first step, every 1,000 steps and the final step save `<output>/last.pt`
+(default: `outputs/cpt/last.pt`).
 Allow ~24 GB for two snapshots. The checkpoint contains model and optimizer
 state, step, original learning-rate schedule, config, GPU count and resolved
 input manifest. Only one job can write a run directory at a time. Nonfinite
 loss, validation metrics, weights or optimizer state stop the workers before
 the last good checkpoint is replaced.
 
-Resume with the same GPU count, settings and data. The original initialization
-weights are not needed for resume:
+Resume with the original `output=...`, GPU count, data and training settings.
+The trainer rejects a different `val_diffusion_steps` to keep TensorBoard
+curves comparable. The original initializer is not needed:
 
 ```bash
 conda activate voxel
 set -o pipefail
 
 CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
-HF_HUB_DISABLE_XET=1 \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 OMP_NUM_THREADS=2 \
 PYTHONPATH="$(pwd)" \
@@ -131,8 +148,12 @@ torchrun --standalone --nproc-per-node=8 scripts/train.py \
 ```
 
 If interrupted before the first checkpoint, repeat the original command without
-`--resume`. Use a new `output=...` for different settings. Older checkpoints
-without a data manifest still work for inference, but cannot safely resume.
+`--resume`. Use a new `output=...` for different settings. Checkpoints from
+before configurable validation require `val_diffusion_steps=1` to resume.
+Resume also requires a matching data manifest. Inference does not require a
+manifest, but the model architecture and weights must be compatible and the
+saved crop must be 240³ or 480³. Legacy 256³ checkpoints are rejected.
+
 To extend a run, add `steps=200000` to the resume command. The original
 initializer is retained as metadata and the original learning-rate curve is
 preserved. Beyond its end, training holds the final rate.

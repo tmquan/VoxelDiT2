@@ -25,6 +25,9 @@ from voxeldit2.train import check_inputs, load_config
         "init",
         "init=",
         "init=~",
+        "init=#weights.ckpt",
+        "init= #local weights",
+        "init=~ #local weights",
         "init=false",
         "init=''",
         "steps=true",
@@ -296,6 +299,45 @@ def test_extended_run_preserves_initialization_and_original_lr_curve(cfg, tmp_pa
     assert cpt._learning_rate(100001, 5e-5, 1000, 100000) == pytest.approx(5e-6)
 
 
+@pytest.mark.parametrize("saved_steps, requested", [(1, 35), (35, 1), (None, 35)])
+def test_resume_rejects_changed_validation_steps_before_writing(
+    cfg, tmp_path, saved_steps, requested
+):
+    device = torch.device("cpu")
+    cfg["val_diffusion_steps"] = saved_steps or 1
+    train(cfg, device, 0, 1, False)
+    run = tmp_path / "run"
+    last = run / "last.pt"
+    if saved_steps is None:
+        saved = torch.load(last, weights_only=True)
+        del saved["config"]["val_diffusion_steps"]
+        torch.save(saved, last)
+    before = {p.name: p.read_bytes() for p in run.iterdir()}
+    with pytest.raises(ValueError, match=f"val_diffusion_steps={cfg['val_diffusion_steps']}"):
+        train({**cfg, "steps": 2, "val_diffusion_steps": requested}, device, 0, 1, True)
+    assert {p.name: p.read_bytes() for p in run.iterdir()} == before
+    train({**cfg, "steps": 2}, device, 0, 1, True)
+    assert (
+        torch.load(last, weights_only=True)["config"]["val_diffusion_steps"]
+        == cfg["val_diffusion_steps"]
+    )
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["missing", "empty"])
+def test_resume_starts_once_in_an_unused_directory(cfg, tmp_path, existing, capsys):
+    output = tmp_path / "run"
+    if existing:
+        output.mkdir()
+    device = torch.device("cpu")
+    train(cfg, device, 0, 1, True)
+    assert "starting a new run at step 1" in capsys.readouterr().out
+    train({**cfg, "steps": 2}, device, 0, 1, True)
+    assert "Resuming" in capsys.readouterr().out
+    state = torch.load(output / "last.pt", weights_only=True)
+    assert state["step"] == 2
+    assert all(slot["step"] == 2 for slot in state["optimizer"]["state"].values())
+
+
 def test_setup_and_restart_before_first_checkpoint(cfg, tmp_path):
     check_inputs(cfg)
     output = tmp_path / "run"
@@ -307,8 +349,12 @@ def test_setup_and_restart_before_first_checkpoint(cfg, tmp_path):
         train({**cfg, "output": str(tmp_path / "EM")}, torch.device("cpu"), 0, 1, False)
     output.mkdir()
     OmegaConf.save(cfg, output / "config.yaml")
+    partial = output / "last.pt.tmp"
+    partial.write_bytes(b"incomplete")
     with pytest.raises(FileNotFoundError, match="No checkpoint"):
         train(cfg, torch.device("cpu"), 0, 1, True)
+    assert partial.read_bytes() == b"incomplete"
+    assert not (output / "last.pt").exists()
     train(cfg, torch.device("cpu"), 0, 1, False)
     assert (output / "last.pt").is_file()
 

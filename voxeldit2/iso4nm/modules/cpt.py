@@ -88,8 +88,6 @@ def validate(model, dataset, rank, device, writer, step, *, diffusion_steps):
 def train(cfg, device, rank, world, resume):
     out = Path(cfg["output"]).expanduser()
     last = out / "last.pt"
-    if resume and not last.is_file():
-        raise FileNotFoundError(f"No checkpoint at {last}. Start a new run without --resume.")
     with ExitStack() as run:
         if rank == 0:
             out.mkdir(parents=True, exist_ok=True)
@@ -110,6 +108,19 @@ def train(cfg, device, rank, world, resume):
                 ):
                     raise FileExistsError(f"Unrelated files in {out}; use a new output=...")
                 print("No completed checkpoint; restarting from step 1.", flush=True)
+        if resume:
+            # Only rank zero holds the lock; all workers must restore or start together.
+            nonempty = torch.tensor(rank == 0 and any(out.iterdir()), device=device)
+            if world > 1:
+                dist.broadcast(nonempty, src=0)
+            resume = nonempty.item()
+            if resume and not last.is_file():
+                raise FileNotFoundError(
+                    f"No checkpoint at {last}; refusing to restart in a nonempty directory. "
+                    "If the first save was interrupted, retry without --resume."
+                )
+            if rank == 0 and not resume:
+                print(f"--resume: {out} is empty; starting a new run at step 1.", flush=True)
         _fit(cfg, device, rank, world, last, resume, run)
 
 
@@ -126,6 +137,12 @@ def _fit(cfg, device, rank, world, last, resume, run):
         for key in ("model", "crop", "batch_size", "seed", "datasets", "lr", "warmup"):
             if cfg[key] != state["config"][key]:
                 raise ValueError(f"Resume config changed: {key}")
+        # Checkpoints from before the sampler was configurable always used one step.
+        saved_steps = state["config"].get("val_diffusion_steps", 1)
+        if cfg["val_diffusion_steps"] != saved_steps:
+            raise ValueError(
+                f"Resume requires val_diffusion_steps={saved_steps} to keep validation comparable"
+            )
         if state["world"] != world:
             raise ValueError("Resume with the original number of workers/GPU ranks")
         cfg = {**cfg, "init": state["config"]["init"]}
@@ -229,6 +246,7 @@ def _fit(cfg, device, rank, world, last, resume, run):
             )
             if writer:
                 temp = last.with_suffix(".pt.tmp")
+                print(f"Saving {last} at step {step}...", flush=True)
                 torch.save(
                     {
                         "step": step,
