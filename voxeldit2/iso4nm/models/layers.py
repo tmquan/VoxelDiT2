@@ -19,7 +19,8 @@ def rotary_grid(side, dim, device):
     head_width(dim, 1)
     # Retain the 2D checkpoint's alternating X/Y pairs; route every third pair to Z.
     pos = torch.linspace(0, 16, side, device=device)
-    xyz = torch.stack(torch.meshgrid(pos, pos, pos, indexing="ij")[::-1], -1).reshape(-1, 3)
+    z, y, x = torch.meshgrid(pos, pos, pos, indexing="ij")
+    xyz = rearrange([x, y, z], "coord z y x -> (z y x) coord")
     pair = torch.arange(dim // 2, device=device)
     axes = torch.where(pair % 3 == 2, 2, pair % 2)
     phase = xyz[:, axes] * 10000.0 ** (-4 * (pair // 2) / dim)
@@ -27,8 +28,9 @@ def rotary_grid(side, dim, device):
 
 
 def rotate(x, rotations):
-    pairs = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
-    return torch.view_as_real(pairs * rotations).flatten(-2)
+    pairs = rearrange(x.float(), "... (pairs ri) -> ... pairs ri", ri=2)
+    rotated = torch.view_as_real(torch.view_as_complex(pairs) * rotations)
+    return rearrange(rotated, "... pairs ri -> ... (pairs ri)")
 
 
 class Attention(nn.Module):
@@ -41,11 +43,16 @@ class Attention(nn.Module):
         self.proj = nn.Linear(width, width)
 
     def forward(self, x, rotations):
-        q, k, v = rearrange(self.qkv(x), "b n (s h d) -> s b h n d", s=3, h=self.heads)
+        q, k, v = rearrange(
+            self.qkv(x),
+            "batch tokens (qkv heads dim) -> qkv batch heads tokens dim",
+            qkv=3,
+            heads=self.heads,
+        )
         q = rotate(self.q_norm(q), rotations).to(v.dtype)
         k = rotate(self.k_norm(k), rotations).to(v.dtype)
         out = F.scaled_dot_product_attention(q, k, v)
-        return self.proj(rearrange(out, "b h n d -> b n (h d)"))
+        return self.proj(rearrange(out, "batch heads tokens dim -> batch tokens (heads dim)"))
 
 
 class SwiGLU(nn.Module):
@@ -72,6 +79,9 @@ class Block(nn.Module):
         nn.init.zeros_(self.adaLN_modulation[-1].bias)
 
     def forward(self, tokens, condition, rotations):
-        a, b, g, c, d, h = self.adaLN_modulation(condition).chunk(6, -1)
-        tokens = tokens + g * self.attn(self.norm1(tokens) * (1 + b) + a, rotations)
-        return tokens + h * self.mlp(self.norm2(tokens) * (1 + d) + c)
+        modulation = self.adaLN_modulation(condition)
+        attn_shift, attn_scale, attn_gate, mlp_shift, mlp_scale, mlp_gate = modulation.chunk(6, -1)
+        tokens = tokens + attn_gate * self.attn(
+            self.norm1(tokens) * (1 + attn_scale) + attn_shift, rotations
+        )
+        return tokens + mlp_gate * self.mlp(self.norm2(tokens) * (1 + mlp_scale) + mlp_shift)

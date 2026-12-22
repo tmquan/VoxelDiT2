@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import torch
+from einops import reduce, repeat
 
 
 def load_pixeldit2(model, source):
@@ -20,14 +21,15 @@ def load_pixeldit2(model, source):
     }
     if "s_embedder.proj.weight" not in weights:
         raise ValueError(f"{source} is not an EMA initializer. Use --resume for last.pt.")
-    p, width = model.patch, model.embed.out_features
+    patch, width = model.patch, model.embed.out_features
     kernel = weights["s_embedder.proj.weight"]
-    if kernel.shape != (width, 3 * p * p) or model.head_dim != 80:
+    if kernel.shape != (width, 3 * patch**2) or model.head_dim != 80:
         raise ValueError("PixelDiT2 requires H/16 geometry. Use init=null for a scratch model.")
     # A depth-constant grey stack should embed identically to a replicated RGB image.
-    grey = kernel.reshape(width, 3, p * p).sum(1)
+    axes = dict(rgb=3, y=patch, x=patch)
+    grey = reduce(kernel, "width (rgb y x) -> width y x", "sum", **axes)
     state = {
-        "embed.weight": grey.repeat(1, p) / p,
+        "embed.weight": repeat(grey, "width y x -> width (z y x)", z=patch) / patch,
         "embed.bias": weights["s_embedder.proj.bias"],
         "context": weights["in_context_posemb"],
         "null": weights["y_embedder.embedding_table.weight"][-1:],
@@ -41,8 +43,9 @@ def load_pixeldit2(model, source):
             state[key.replace("t_embedder.mlp.", "time.")] = value
     for part in ("weight", "bias"):
         state[f"mod.{part}"] = weights[f"final_layer.adaLN_modulation.1.{part}"]
-        rgb = weights[f"final_layer.linear.{part}"].unflatten(0, (p * p, 3))
+        rgb = weights[f"final_layer.linear.{part}"]
+        plane = reduce(rgb, "(y x rgb) ... -> y x ...", "mean", **axes)
         # Start the new residual readout near identity, not with a 2D image in every plane.
-        state[f"out.{part}"] = torch.cat([rgb.mean(1)] * p) * 0.01
+        state[f"out.{part}"] = repeat(plane, "y x ... -> (z y x) ...", z=patch) * 0.01
     model.load_state_dict(state, strict=True)
     return source

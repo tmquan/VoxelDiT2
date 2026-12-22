@@ -52,6 +52,31 @@ def _learning_rate(step, peak, warmup, schedule_steps):
     return peak * warm * (0.55 + 0.45 * math.cos(math.pi * progress))
 
 
+def _restore_adamw(optimizer, saved, step):
+    # AdamW silently initializes missing slots on the next update.
+    if not isinstance(saved, dict) or not isinstance(saved.get("state"), dict):
+        raise ValueError("Missing AdamW optimizer state")
+    groups = saved.get("param_groups")
+    if not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict):
+        raise ValueError("Expected one AdamW optimizer parameter group")
+    expected = optimizer.state_dict()["param_groups"][0]
+    for key in ("params", "betas", "eps", "weight_decay", "amsgrad", "maximize"):
+        if groups[0].get(key) != expected[key]:
+            raise ValueError(f"Incompatible AdamW optimizer group: {key}")
+    if set(expected["params"]) != saved["state"].keys():
+        raise ValueError("Incomplete AdamW optimizer state")
+    for index, param in zip(expected["params"], optimizer.param_groups[0]["params"], strict=True):
+        slot = saved["state"][index]
+        if not isinstance(slot, dict) or not torch.is_tensor(slot.get("step")):
+            raise ValueError(f"Missing optimizer step for parameter {index}")
+        if slot["step"].ndim != 0 or slot["step"].item() != step:
+            raise ValueError(f"Expected optimizer step {step} for parameter {index}")
+        for key in ("exp_avg", "exp_avg_sq"):
+            if not torch.is_tensor(slot.get(key)) or slot[key].shape != param.shape:
+                raise ValueError(f"Invalid optimizer {key} for parameter {index}")
+    optimizer.load_state_dict(saved)
+
+
 def train(cfg, device, rank, world, resume):
     out = Path(cfg["output"]).expanduser()
     last = out / "last.pt"
@@ -90,18 +115,6 @@ def train(cfg, device, rank, world, resume):
                 print(f"--resume: {out} is empty; starting a new run at step 1.", flush=True)
         torch.manual_seed(cfg["seed"])
         module = VoxelDiT2CPTModule(cfg, rank, world, last, resume)
-        if rank == 0:
-            from torch.utils.tensorboard import SummaryWriter
-
-            purge = module.start + 1 if (out / "config.yaml").exists() else None
-            OmegaConf.save(module.cfg, out / "config.yaml")
-            module.writer = run.enter_context(SummaryWriter(str(out), purge_step=purge))
-            print(
-                f"VoxelDiT2 CPT | {sum(p.numel() for p in module.parameters()):,} parameters | "
-                f"{cfg['crop']}³ | {world} ranks × {cfg['batch_size']} crops | {out}",
-                flush=True,
-            )
-
         bar = RichProgressBar(
             theme=RichProgressBarTheme(metrics_format=".6g"),
             console_kwargs={"stderr": not sys.stdout.isatty()},
@@ -124,7 +137,11 @@ def train(cfg, device, rank, world, resume):
             enable_model_summary=False,
             logger=False,
         )
-        trainer.fit(module)
+        try:
+            trainer.fit(module)
+        finally:
+            if module.writer is not None:
+                module.writer.close()
 
 
 class VoxelDiT2CPTModule(pl.LightningModule):
@@ -163,15 +180,15 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             cfg = {**cfg, "init": state["config"]["init"]}
             self.schedule_steps = state.get("schedule_steps", state["config"]["steps"])
             self.start = state["step"]
+            if type(self.start) is not int or self.start < 1:
+                raise ValueError("Expected a positive checkpoint step")
             if self.start >= cfg["steps"]:
                 raise ValueError(f"Already at step {self.start}; increase steps=... to continue")
-            self.optimizer_state = state["optimizer"]
+            self.optimizer_state = state.get("optimizer")
         self.cfg = cfg
         self.model = VoxelDiT2(**cfg["model"])
         if resume:
             self.model.load_state_dict(state["model"])
-            if rank == 0:
-                self.report(f"Resuming {last} at step {self.start}")
         elif rank == 0:
             source = "scratch" if cfg["init"] is None else load_pixeldit2(self.model, cfg["init"])
             self.report(f"Initialization: {source}")
@@ -187,9 +204,10 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             betas=(0.9, 0.99),
             fused=self.device.type == "cuda",
         )
-        if self.optimizer_state is not None:
-            optimizer.load_state_dict(self.optimizer_state)
+        if self.start:
+            _restore_adamw(optimizer, self.optimizer_state, self.start)
             self.optimizer_state = None
+            self._check_training_state(optimizer, self.start)
         return optimizer
 
     def train_dataloader(self):
@@ -209,6 +227,21 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         return DataLoader(range(len(self.val_set.groups)), batch_size=None)
 
     def on_train_start(self):
+        # Lightning has now restored the optimizer on every rank.
+        if self.trainer.is_global_zero:
+            from torch.utils.tensorboard import SummaryWriter
+
+            out = self.last.parent
+            if self.start:
+                self.report(f"Resuming {self.last} at step {self.start}")
+            purge = self.start + 1 if (out / "config.yaml").exists() else None
+            OmegaConf.save(self.cfg, out / "config.yaml")
+            self.writer = SummaryWriter(str(out), purge_step=purge)
+            self.report(
+                f"VoxelDiT2 CPT | {sum(p.numel() for p in self.parameters()):,} parameters | "
+                f"{self.cfg['crop']}³ | {self.trainer.world_size} ranks × "
+                f"{self.cfg['batch_size']} crops | {out}"
+            )
         self.last_log, self.clock = self.start, time.monotonic()
         self.stats = torch.zeros(3, device=self.device)
 
@@ -295,11 +328,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         # Never publish an interval's last step before validation succeeds.
         self._save_if_due()
 
-    def _save_if_due(self):
-        step = self.step
-        if step not in (1, self.cfg["steps"]) and step % self.cfg["save_every"]:
-            return
-        optimizer = self.optimizers(use_pl_optimizer=False)
+    def _check_training_state(self, optimizer, step):
         moments = (
             value
             for slot in optimizer.state.values()
@@ -311,6 +340,13 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             self.device,
             f"training state at step {step}",
         )
+
+    def _save_if_due(self):
+        step = self.step
+        if step not in (1, self.cfg["steps"]) and step % self.cfg["save_every"]:
+            return
+        optimizer = self.optimizers(use_pl_optimizer=False)
+        self._check_training_state(optimizer, step)
         if self.writer:
             temp = self.last.with_suffix(".pt.tmp")
             self.report(f"Saving {self.last} at step {step}...")

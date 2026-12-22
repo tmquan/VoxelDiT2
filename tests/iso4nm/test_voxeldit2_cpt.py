@@ -1,6 +1,7 @@
 import fcntl
 import os
 import sys
+from unittest.mock import Mock
 
 import h5py
 import numpy as np
@@ -11,11 +12,12 @@ from pytorch_lightning.callbacks import RichProgressBar
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from voxeldit2 import VoxelDiT2
+from voxeldit2.iso4nm.callbacks import log_validation
 from voxeldit2.iso4nm.datasets import Crops
 from voxeldit2.iso4nm.inference import reconstruct
 from voxeldit2.iso4nm.losses import flow_loss
 from voxeldit2.iso4nm.models import load_pixeldit2
-from voxeldit2.iso4nm.models.layers import rotary_grid
+from voxeldit2.iso4nm.models.layers import rotary_grid, rotate
 from voxeldit2.iso4nm.modules import cpt, train
 from voxeldit2.iso4nm.transforms import FINE, measured, native_shape, observation
 from voxeldit2.train import check_inputs, load_config
@@ -58,7 +60,11 @@ def test_rotary_positions_distinguish_all_three_axes():
         rotary_grid(2, 4, "cpu")
     for width in (8, 80):
         positions = rotary_grid(2, width, "cpu")
-        assert all(not torch.equal(positions[0], positions[index]) for index in (1, 2, 4))
+        # The first three pairs encode X, Y, Z while tokens flatten in ZYX order.
+        changed = positions[[1, 2, 4], :3] != positions[0, :3]
+        assert torch.equal(changed, torch.eye(3, dtype=torch.bool))
+    rotated = rotate(torch.arange(8.0), torch.full((4,), 1j))
+    torch.testing.assert_close(rotated, torch.tensor([-1.0, 0, -3, 2, -5, 4, -7, 6]))
 
 
 def test_cancelling_outliers_cannot_hide_native_error():
@@ -121,6 +127,49 @@ def test_local_ema_import(tmp_path):
     load_pixeldit2(model, path)
     plane = torch.rand(4)
     torch.testing.assert_close(model.embed.weight @ plane.repeat(2), kernel @ plane.repeat(3))
+    for part in ("weight", "bias"):
+        rgb = src[f"final_layer.linear.{part}"]
+        grey = torch.stack([pixel.mean(0) for pixel in rgb.split(3)])
+        torch.testing.assert_close(getattr(model.out, part), torch.cat((grey, grey)) * 0.01)
+
+
+@torch.no_grad()
+def test_conditioning_keeps_samples_separate(tiny_grids):
+    torch.manual_seed(2)
+    model = VoxelDiT2(4, 16, 1, 2).eval()
+    for layer in (model.geometry, model.mod, model.out):
+        layer.weight.normal_(std=0.1)
+    x = torch.rand(2, 1, 8, 8, 8)
+    t = torch.tensor([0.2, 0.7])
+    spacing = torch.tensor([[30, 6, 6], [40, 8, 8]])
+    expected = torch.cat([model(x[i : i + 1], t[i], spacing[i]) for i in range(2)])
+    torch.testing.assert_close(model(x, t, spacing), expected)
+    torch.testing.assert_close(model(x, t[:, None], spacing), expected)
+    torch.testing.assert_close(model(x, t[0], spacing[:1]), model(x, t[0].expand(2), spacing[0]))
+    with pytest.raises(ValueError, match="spacing"):
+        model(x, t, spacing.T)
+    with pytest.raises(ValueError, match="time"):
+        model(x[:1], t, FINE)
+    with pytest.raises(ValueError, match="time"):
+        model(x, t[None], FINE)
+
+
+@torch.no_grad()
+def test_patch_tokens_and_voxels_both_follow_zyx_order(tiny_grids):
+    model = VoxelDiT2(4, 8, 1, 1).eval()
+    axis = torch.arange(8)
+    z, y, x = torch.meshgrid(axis, axis, axis, indexing="ij")
+    patch = (z // 4) * 4 + (y // 4) * 2 + x // 4
+    voxel = (z % 4) * 16 + (y % 4) * 4 + x % 4
+    volume = (64 * patch + voxel).float()[None, None]
+    sequence = torch.arange(512.0).view(1, 8, 64)
+    embedded = []
+    model.embed.register_forward_pre_hook(lambda _, args: embedded.append(args[0]))
+    # Inject a known readout so a matching pair of wrong permutations cannot cancel out.
+    model.out.register_forward_hook(lambda *_: 2 * sequence)
+    result = model(volume, 1.0, FINE)
+    torch.testing.assert_close(embedded[0], 2 * sequence - 1)
+    torch.testing.assert_close(result, 2 * volume)
 
 
 @pytest.mark.parametrize(
@@ -224,6 +273,17 @@ def test_preflight_and_validation_use_identical_fixed_views(cfg, monkeypatch):
     visited.clear()
     train(cfg, torch.device("cpu"), 0, 1, False)
     assert visited == list(range(8))
+
+
+def test_tensorboard_panel_preserves_rows_and_slice_orientation():
+    writer = Mock()
+    raw = torch.arange(64.0).view(4, 4, 4)
+    x1 = raw[None, None]
+    log_validation(writer, 5, "EM", {}, x1, x1 + 100)
+    expected = torch.cat((raw[2], raw[:, 2], raw[:, :, 2]), dim=1)
+    tag, panel, step = writer.add_image.call_args.args
+    assert tag == "val/EM/input_above_prediction" and step == 5
+    assert torch.equal(panel, torch.cat((expected, expected + 100)))
 
 
 def test_lightning_rich_bar_keeps_redirected_stdout_plain(cfg, monkeypatch, capsys):
@@ -333,6 +393,36 @@ def test_extended_run_preserves_initialization_and_original_lr_curve(cfg, tmp_pa
         assert state["schedule_steps"] == 1
         assert state["optimizer"]["param_groups"][0]["lr"] == pytest.approx(cfg["lr"] * 0.1)
     assert cpt._learning_rate(100001, 5e-5, 1000, 100000) == pytest.approx(5e-6)
+
+
+@pytest.mark.parametrize("fault", ["missing", "empty", "group", "slot", "step", "shape", "nan"])
+def test_bad_optimizer_cannot_change_run_files(cfg, tmp_path, fault):
+    device = torch.device("cpu")
+    train(cfg, device, 0, 1, False)
+    run = tmp_path / "run"
+    last = run / "last.pt"
+    checkpoint = torch.load(last, weights_only=True)
+    optimizer = checkpoint["optimizer"]
+    slot = next(iter(optimizer["state"].values()))
+    if fault == "missing":
+        checkpoint["optimizer"] = None
+    elif fault == "empty":
+        optimizer["state"].clear()
+    elif fault == "group":
+        optimizer["param_groups"][0]["params"].pop()
+    elif fault == "slot":
+        optimizer["state"].popitem()
+    elif fault == "step":
+        slot["step"].zero_()
+    elif fault == "shape":
+        slot["exp_avg"] = torch.zeros(1)
+    else:
+        slot["exp_avg_sq"].fill_(float("nan"))
+    torch.save(checkpoint, last)
+    before = {p.name: p.read_bytes() for p in run.iterdir()}
+    with pytest.raises((ValueError, FloatingPointError), match="optimizer|Non-finite"):
+        train({**cfg, "steps": 2}, device, 0, 1, True)
+    assert {p.name: p.read_bytes() for p in run.iterdir()} == before
 
 
 @pytest.mark.parametrize("saved_steps, requested", [(1, 35), (35, 1), (None, 35)])

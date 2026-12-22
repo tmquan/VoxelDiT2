@@ -178,6 +178,18 @@ def test_nonzero_patch_bias_keeps_phase_between_tiles(tmp_path, tiny_grids):
         np.testing.assert_array_equal(line[:16], line[16:32])
 
 
+@pytest.mark.parametrize("batch, channels", [(1, 2), (2, 1)])
+def test_export_rejects_extra_channels_or_samples(tmp_path, tiny_grids, batch, channels):
+    src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
+    with h5py.File(src, "w") as f:
+        f["main"] = np.full((16, 16, 16), 128, np.uint8)
+    model = VoxelDiT2(4, 32, 1, 4)
+    model.register_forward_hook(lambda _, args, out: out.expand(batch, channels, -1, -1, -1))
+    with pytest.raises(ValueError, match="Prediction shape"):
+        predict_volume(model, src, dst, 16, FINE, steps=2)
+    assert list(tmp_path.iterdir()) == [src]
+
+
 def test_failed_export_does_not_publish_output(tmp_path, monkeypatch, tiny_grids):
     src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
     with h5py.File(src, "w") as f:

@@ -5,6 +5,7 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
+from einops import rearrange, repeat
 
 FINE = (4, 4, 4)
 GRID_SIDES = (240, 480)
@@ -51,15 +52,19 @@ def clean_lift(raw, spacing, side):
     if raw.shape[-3:] != native_shape(side, spacing):
         raise ValueError("Native crop must cover the requested fine grid")
     x = raw
+    repeats = []
     for axis, (pitch, fine) in enumerate(zip(spacing, FINE, strict=True), -3):
-        if pitch == fine:
-            continue
         if pitch % fine == 0:
-            x = x.repeat_interleave(int(pitch / fine), dim=axis).narrow(axis, 0, side)
+            repeats.append(min(side, int(pitch / fine)))
         else:
             lift = _fractional_lift(side, fine, x.size(axis), pitch).to(x)
             x = F.linear(x.movedim(axis, -1), lift).movedim(-1, axis)
-    return x
+            repeats.append(1)
+    # Lift fractional axes first so integer replication needs just one allocation.
+    dz, dy, dx = repeats
+    if max(repeats) > 1:
+        x = repeat(x, "... z y x -> ... (z dz) (y dy) (x dx)", dz=dz, dy=dy, dx=dx)
+    return x[..., :side, :side, :side]
 
 
 def resample(x, src, dst, shape, offset=(0, 0, 0)):
@@ -68,10 +73,19 @@ def resample(x, src, dst, shape, offset=(0, 0, 0)):
     ``offset`` is the destination's lower corner relative to the source. Using
     actual pitches instead of a shape ratio keeps 30/4 and 6/4 aligned across tiles.
     """
-    for axis, (a, b, n, start) in enumerate(zip(src, dst, shape, offset, strict=True), -3):
-        m = x.shape[axis]
-        if n < 1 or m < 1 or min(a, b) <= 0:
-            raise ValueError("Empty grid or nonpositive voxel spacing")
+    axes = tuple(zip(x.shape[-3:], src, dst, shape, offset, strict=True))
+    if any(min(m, a, b, n) <= 0 for m, a, b, n, _ in axes):
+        raise ValueError("Empty grid or nonpositive voxel spacing")
+    # Pool only whole, aligned cells. Shifted or partial cells need physical weights.
+    aligned = all(start == 0 and b % a == 0 and m == n * (b // a) for m, a, b, n, start in axes)
+    if aligned and x.dtype in (torch.float32, torch.float64):
+        block = tuple(int(b / a) for _, a, b, _, _ in axes)
+        if block == (1, 1, 1):
+            return x
+        channels = rearrange(x, "... z y x -> (...) z y x")
+        return F.avg_pool3d(channels, block).reshape(*x.shape[:-3], *shape)
+
+    for axis, (m, a, b, n, start) in enumerate(axes, -3):
         if a == b and start == 0 and m == n:
             continue
         if b > a:

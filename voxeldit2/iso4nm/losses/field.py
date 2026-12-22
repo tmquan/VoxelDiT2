@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+from einops import rearrange
 
 from ..models import predict_clean
 from ..transforms import clean_lift, measured, observation
@@ -26,7 +27,7 @@ def flow_loss(model, raw, spacing, observed, side, patch, seed):
     # This lift defines the path, never a fabricated high-resolution label.
     x0 = clean_lift(raw, spacing, side)
     t = torch.rand(len(raw), device=raw.device, generator=rng).mul_(1.25).clamp_max_(1)
-    state = torch.lerp(x0, x1, t[:, None, None, None, None])
+    state = torch.lerp(x0, x1, rearrange(t, "batch -> batch 1 1 1 1"))
     pred = predict_clean(model, state, t, observed)
     projected, target = measured(pred, raw, spacing)
     mse = F.mse_loss(projected, target)

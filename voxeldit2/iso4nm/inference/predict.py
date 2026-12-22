@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 import h5py
 import numpy as np
 import torch
+from einops import rearrange
 from tqdm import tqdm
 
 from ..datasets import intensity_range, raw_spacing
@@ -152,8 +153,9 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
                 data = torch.as_tensor(raw[tuple(src)], device=device, dtype=torch.float32)
                 data = ((data - lo) / (hi - lo)).clamp(0, 1)
                 x1 = resample(data, spacing, FINE, (side,) * 3, offset)
-                prediction = reconstruct(model, x1[None, None], spacing, steps)[0, 0]
-                core = prediction[tuple(keep)]
+                tile = rearrange(x1, "z y x -> 1 1 z y x")
+                prediction = reconstruct(model, tile, spacing, steps)
+                core = rearrange(prediction, "1 1 z y x -> z y x")[tuple(keep)]
                 if not torch.isfinite(core).all():
                     raise FloatingPointError(f"Non-finite prediction at {corner}")
                 result[tuple(dst)] = (core * (hi - lo) + lo).round().byte().cpu().numpy()

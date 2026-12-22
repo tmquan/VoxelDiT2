@@ -2,6 +2,7 @@ import h5py
 import numpy as np
 import pytest
 import torch
+from einops import reduce
 
 from voxeldit2.iso4nm.datasets.lazy import Crops, _crop
 from voxeldit2.iso4nm.losses import seam_loss
@@ -39,13 +40,45 @@ def test_fractional_pitch_is_not_rounded_or_stretched():
     torch.testing.assert_close(fine.flatten(), torch.tensor([3.0, 6.0, 10.0, 14.0]))
 
 
+@pytest.mark.parametrize("pitch", [(40, 8, 8), (8, 40, 8), (8, 8, 40), (40, 4, 4)])
+def test_integer_blocks_match_repetition_and_mean_gradients(pitch):
+    side = 40
+    dz, dy, dx = (s // 4 for s in pitch)
+    shape = native_shape(side, pitch)
+    raw = torch.rand(2, 1, *reversed(shape)).transpose(-3, -1)
+    expected = raw.repeat_interleave(dz, -3).repeat_interleave(dy, -2).repeat_interleave(dx, -1)
+    assert torch.equal(clean_lift(raw, pitch, side), expected)
+
+    pred = torch.rand(2, 1, side, side, side, requires_grad=True)
+    pooled, target = measured(pred, raw, pitch)
+    mean = reduce(pred, "... (z dz) (y dy) (x dx) -> ... z y x", "mean", dz=dz, dy=dy, dx=dx)
+    assert torch.equal(target, raw)
+    torch.testing.assert_close(pooled, mean)
+    torch.testing.assert_close(
+        torch.autograd.grad(pooled, pred, raw)[0], torch.autograd.grad(mean, pred, raw)[0]
+    )
+
+
+def test_integer_ratios_still_honor_offsets_partial_cells_and_centres():
+    coarse = (4, 4, 8)
+    line = torch.arange(6.0).view(1, 1, 6)
+    shifted = resample(line, FINE, coarse, (1, 1, 3), offset=(0, 0, 4))
+    torch.testing.assert_close(shifted.flatten(), torch.tensor([1.5, 3.5, 5.0]))
+    partial = resample(line[..., :5], FINE, coarse, (1, 1, 3))
+    torch.testing.assert_close(partial.flatten(), torch.tensor([0.5, 2.5, 4.0]))
+    enlarged = resample(line[..., :2], coarse, FINE, (1, 1, 4))
+    torch.testing.assert_close(enlarged.flatten(), torch.tensor([0.0, 0.25, 0.75, 1.0]))
+
+
 @pytest.mark.parametrize("pitch", DEGRADATIONS)
 def test_all_acquisitions_preserve_constant_intensity(pitch):
     raw = torch.full((1, 1, 32, 32, 32), 0.25)
     torch.testing.assert_close(observation(raw, FINE, pitch, 32), raw)
 
 
-@pytest.mark.parametrize("pitch", [FINE, *DEGRADATIONS, (6, 30, 6), (4.5, 4.3, 7.5)])
+@pytest.mark.parametrize(
+    "pitch", [FINE, *DEGRADATIONS, (6, 30, 6), (8, 30, 8), (12, 6, 4), (4.5, 4.3, 7.5)]
+)
 def test_clean_lift_recovers_every_fully_observed_cell(pitch):
     side = 80
     raw = torch.rand(2, 1, *native_shape(side, pitch), generator=torch.Generator().manual_seed(4))

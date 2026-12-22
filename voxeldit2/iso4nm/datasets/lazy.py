@@ -6,6 +6,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import torch
+from einops import rearrange
 from torch.utils.data import Dataset
 
 from ..transforms import degraded_spacing, native_shape, validate_grid
@@ -175,4 +176,4 @@ class Crops(Dataset):
             x = x.permute(0, *(i + 1 for i in order))
             spacing = tuple(spacing[i] for i in order)
             observed = tuple(observed[i] for i in order)
-        return name, x[:, None], spacing, observed
+        return name, rearrange(x, "batch z y x -> batch 1 z y x"), spacing, observed

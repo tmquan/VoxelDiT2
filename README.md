@@ -17,6 +17,9 @@ The [iso4nm package](voxeldit2/iso4nm) contains:
 
 The config stays in [configs/](configs), and [tests/iso4nm/](tests/iso4nm)
 mirrors the task. `from voxeldit2 import VoxelDiT2` remains the public model import.
+`model(x, t, spacing)` preserves the `[B, 1, Z, Y, X]` cube shape. Use a scalar
+time or one per sample (`[B]` or `[B, 1]`), and a shared ZYX spacing triple
+or `[B, 3]` spacings in nanometres.
 
 ## Environment setup
 
@@ -153,9 +156,12 @@ The trainer rejects a different `val_diffusion_steps` to keep TensorBoard
 curves comparable. The original initializer is not needed to load a checkpoint.
 Use a new `output=...` for different settings. Checkpoints from
 before configurable validation require `val_diffusion_steps=1` to resume.
-Resume also requires a matching data manifest. Inference does not require a
-manifest, but the model architecture and weights must be compatible and the
-saved crop must be 240³ or 480³. Legacy 256³ checkpoints are rejected.
+Resume checks the data manifest and restores the AdamW history for every
+parameter before changing `config.yaml` or writing TensorBoard events. Missing
+moments or step counters that disagree with the checkpoint stop the run.
+Inference needs neither a manifest nor optimizer history, but the architecture
+and weights must be compatible and the saved crop must be 240³ or 480³.
+Legacy 256³ checkpoints are rejected.
 
 To extend a run, add `steps=200000` to the resume command. The original
 initializer is retained as metadata and the original learning-rate curve is
@@ -194,7 +200,8 @@ outside `.h5.norm.json` bounds are clipped; without a sidecar the range is
 At 4 nm spacing, 480³ covers 1,920 nm per axis: 64×320×320, 48×480×480 or
 48×240×240 native cells respectively. The 240³ grid covers 960 nm per axis:
 32×160×160, 24×240×240 or 24×120×120. Upsampling uses cell centres and physical pitches,
-not ratios of rounded array sizes. Reduction integrates cell overlap.
+not ratios of rounded array sizes. Reduction averages whole blocks on aligned
+integer grids and weights cells by physical overlap for fractional or shifted grids.
 
 On anisotropic data we degrade a measured in-plane axis, permute axes and
 their pitches together, and add noise. Some batches keep the native pitch.
