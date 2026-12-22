@@ -47,12 +47,18 @@ def tile_layout(side, patch, ar):
 def _registration(raw, result, spacing):
     """Keep the source frame distinct from indices on the new 4 nm grid."""
     src, dst = raw.attrs, result.attrs
+
+    def attribute(key):
+        # h5py returns fixed-length strings as bytes and variable-length strings as str.
+        value = src.get(key, "")
+        return value.decode("utf-8") if isinstance(value, bytes) else value
+
     dst["resolution_zyx_nm"] = FINE
     dst["source_shape_zyx"] = raw.shape
     dst["source_spacing_zyx_nm"] = spacing
     for key in ("source", "orientation", "origin_zyx_nm"):
         if key in src:
-            dst[key] = src[key]
+            dst[key] = attribute(key)
     for key in (
         "cc_box_xyz",
         "offset_xyz",
@@ -61,15 +67,15 @@ def _registration(raw, result, spacing):
         "cropped_region_shape_zyx",
     ):
         if key in src:
-            dst[f"source_{key}"] = src[key]
+            dst[f"source_{key}"] = attribute(key)
 
     # Kasthuri boxes use exclusive X/Y ends and an inclusive Z end. Use
     # the actual shape to locate the first outer cell edge on reversed axes.
     offset = src.get("offset_xyz")
-    box = re.fullmatch(r"x (\d+)-\d+, y (\d+)-\d+, z (\d+)-\d+", str(src.get("cc_box_xyz", "")))
+    box = re.fullmatch(r"x (\d+)-\d+, y (\d+)-\d+, z (\d+)-\d+", str(attribute("cc_box_xyz")))
     if box and offset is None:
         offset = tuple(map(int, box.groups()))
-    orientation = str(src.get("orientation", ""))
+    orientation = str(attribute("orientation"))
     reverse = re.match(r"^([xyz](?:,\s*[xyz])*) reversed\b", orientation)
     if not orientation or reverse:
         flipped = np.array([axis in reverse[1] if reverse else False for axis in "zyx"])

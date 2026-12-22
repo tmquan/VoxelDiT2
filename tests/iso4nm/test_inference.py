@@ -110,6 +110,7 @@ def test_overlap_save_preserves_phase_and_protects_files(tmp_path, tiny_grids):
         predict_volume(model, src, dst, 32)
 
 
+@pytest.mark.parametrize("encode", [str, np.bytes_], ids=["text", "fixed-bytes"])
 @pytest.mark.parametrize(
     "orientation, origin, step",
     [
@@ -118,16 +119,16 @@ def test_overlap_save_preserves_phase_and_protects_files(tmp_path, tiny_grids):
     ],
 )
 def test_registration_and_native_crop_survive_export(
-    tmp_path, orientation, origin, step, tiny_grids
+    tmp_path, orientation, origin, step, encode, tiny_grids
 ):
     src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
     box = "x 10-18, y 20-28, z 30-33"
     with h5py.File(src, "w") as f:
         d = f.create_dataset("main", shape=(4, 8, 8), dtype="u1")
-        d.attrs["orientation"] = orientation
-        d.attrs["cc_box_xyz"] = box
+        d.attrs["orientation"] = encode(orientation)
+        d.attrs["cc_box_xyz"] = encode(box)
         d.attrs["voxel_size_nm_zyx"] = (30, 6, 6)
-        d.attrs["source"] = "native"
+        d.attrs["source"] = encode("native")
         d.attrs["cropped_region_offset_zyx"] = (1, 1, 1)
         d.attrs["cropped_region_shape_zyx"] = (1, 2, 2)
     predict_volume(VoxelDiT2(8, 32, 1, 4), src, dst, 32)

@@ -126,6 +126,12 @@ def _fit(cfg, device, rank, world, last, resume, run):
         for key in ("model", "crop", "batch_size", "seed", "datasets", "lr", "warmup"):
             if cfg[key] != state["config"][key]:
                 raise ValueError(f"Resume config changed: {key}")
+        # Checkpoints from before the sampler was configurable always used one step.
+        saved_steps = state["config"].get("val_diffusion_steps", 1)
+        if cfg["val_diffusion_steps"] != saved_steps:
+            raise ValueError(
+                f"Resume requires val_diffusion_steps={saved_steps} to keep validation comparable"
+            )
         if state["world"] != world:
             raise ValueError("Resume with the original number of workers/GPU ranks")
         cfg = {**cfg, "init": state["config"]["init"]}
