@@ -1,0 +1,124 @@
+import h5py
+import numpy as np
+import pytest
+import torch
+
+from voxeldit2.iso4nm.datasets.lazy import Crops, _crop
+from voxeldit2.iso4nm.losses import seam_loss
+from voxeldit2.iso4nm.transforms import (
+    FINE,
+    clean_lift,
+    measured,
+    native_shape,
+    observation,
+    resample,
+)
+from voxeldit2.iso4nm.transforms.degrade import DEGRADATIONS
+from voxeldit2.train import load_config
+
+
+@pytest.mark.parametrize("side", [16, 128, 256, 320, 479, 512])
+def test_unsupported_isotropic_grids_are_rejected(side):
+    with pytest.raises(ValueError, match="240 or 480"):
+        load_config("configs/iso4nm_cpt.yaml", [f"crop={side}"])
+    with pytest.raises(ValueError, match="240 or 480"):
+        Crops({"crop": side}, True)
+
+
+def test_supported_grid_still_requires_whole_patches():
+    with pytest.raises(ValueError, match="divisible"):
+        load_config("configs/iso4nm_cpt.yaml", ["crop=240", "model.patch=32"])
+
+
+def test_fractional_pitch_is_not_rounded_or_stretched():
+    planes = torch.arange(15.0).view(15, 1, 1)
+    pooled = resample(planes, FINE, (30, 4, 4), (2, 1, 1))
+    torch.testing.assert_close(pooled.flatten(), torch.tensor([24.5, 80.5]) / 7.5)
+    ramp = torch.tensor([3.0, 9.0, 15.0]).view(1, 1, -1)
+    fine = resample(ramp, (4, 4, 6), FINE, (1, 1, 4))
+    torch.testing.assert_close(fine.flatten(), torch.tensor([3.0, 6.0, 10.0, 14.0]))
+
+
+@pytest.mark.parametrize("pitch", DEGRADATIONS)
+def test_all_acquisitions_preserve_constant_intensity(pitch):
+    raw = torch.full((1, 1, 32, 32, 32), 0.25)
+    torch.testing.assert_close(observation(raw, FINE, pitch, 32), raw)
+
+
+@pytest.mark.parametrize("pitch", [FINE, *DEGRADATIONS, (6, 30, 6), (4.5, 4.3, 7.5)])
+def test_clean_lift_recovers_every_fully_observed_cell(pitch):
+    side = 80
+    raw = torch.rand(2, 1, *native_shape(side, pitch), generator=torch.Generator().manual_seed(4))
+    endpoint = clean_lift(raw, pitch, side)
+    assert endpoint.shape == (2, 1, side, side, side)
+    measured_endpoint, target = measured(endpoint, raw, pitch)
+    torch.testing.assert_close(measured_endpoint, target, atol=1e-6, rtol=1e-6)
+    constant = clean_lift(torch.full_like(raw, 0.4), pitch, side)
+    torch.testing.assert_close(constant, torch.full_like(endpoint, 0.4))
+
+
+def test_unmeasured_detail_is_not_used_as_a_label():
+    x = torch.arange(20).remainder(2).float().view(1, 1, 20, 1, 1).expand(1, 1, 20, 20, 20)
+    raw = torch.full((1, 1, 2, 20, 20), 0.5)
+    got, target = measured(x, raw, (40, 4, 4))
+    torch.testing.assert_close(got, target)
+    assert seam_loss(x, 4) > 0
+    assert seam_loss(torch.zeros_like(x), 4) == 0
+
+
+def test_no_crop_intersects_held_out_sections():
+    raw = np.broadcast_to(np.arange(40, 140)[:, None, None], (100, 4, 4))
+    rng = np.random.default_rng(5)
+    for _ in range(100):
+        patch = _crop(raw, (10, 4, 4), rng, (35, 67))
+        assert patch.max() < 75 or patch.min() >= 107
+
+
+def test_missing_input_and_single_plane_validation_fail_at_setup(tmp_path, tiny_grids):
+    folder = tmp_path / "EM"
+    folder.mkdir()
+    for name in ("train", "val"):
+        with h5py.File(folder / f"{name}.h5", "w") as f:
+            f.create_dataset("main", shape=(5, 32, 32), dtype="u1")
+    spec = {"spacing": [40, 4, 4], "train": ["train.h5", "missing.h5"], "val": ["val.h5"]}
+    cfg = dict(data_root=tmp_path, datasets={"EM": spec}, seed=1, batch_size=1, crop=16)
+    with pytest.raises(FileNotFoundError, match="missing.h5"):
+        Crops(cfg, True)
+    spec["train"] = ["train.h5"]
+    with pytest.raises(ValueError, match="SSIM"):
+        Crops(cfg, False)
+    cfg["crop"] = 32
+    assert Crops(cfg, False).manifest["EM/val.h5"]["shape"] == (5, 32, 32)
+
+
+@pytest.mark.parametrize("alias", ["parent", "symlink", "hardlink"])
+def test_no_training_alias_of_a_validation_file(tmp_path, alias, tiny_grids):
+    folder = tmp_path / "EM"
+    folder.mkdir()
+    path = folder / "heldout.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("main", shape=(8, 8, 8), dtype="u1")
+    if alias == "symlink":
+        (folder / "alias.h5").symlink_to(path)
+    elif alias == "hardlink":
+        (folder / "alias.h5").hardlink_to(path)
+    train_name = "../EM/heldout.h5" if alias == "parent" else "alias.h5"
+    spec = {"spacing": FINE, "train": [train_name], "val": [path.name]}
+    cfg = dict(data_root=tmp_path, datasets={"EM": spec}, seed=1, batch_size=1, crop=8)
+    with pytest.raises(ValueError, match="share one file"):
+        Crops(cfg, True)
+
+
+def test_split_identity_is_checked_across_dataset_groups(tmp_path, tiny_grids):
+    datasets = {}
+    for group in ("first", "second"):
+        folder = tmp_path / group
+        folder.mkdir()
+        for role in ("train", "val"):
+            with h5py.File(folder / f"{role}.h5", "w") as f:
+                f.create_dataset("main", shape=(8, 8, 8), dtype="u1")
+        datasets[group] = {"spacing": FINE, "train": ["train.h5"], "val": ["val.h5"]}
+    datasets["second"]["val"] = ["../first/train.h5"]
+    cfg = dict(data_root=tmp_path, datasets=datasets, seed=1, batch_size=1, crop=8)
+    with pytest.raises(ValueError, match="share one file"):
+        Crops(cfg, False)

@@ -1,0 +1,18 @@
+# VoxelDiT2 terminology
+
+- **Raw value** (`rawvalue`): the measured intensity of a native EM voxel.
+- **Voxel value** (`voxvalue`): the intensity at a grid location. On the 4 nm
+  output grid this is an estimate, not an additional measurement.
+- **Spacing:** physical distance between voxel centers, written as Z, Y, X in
+  the configuration and HDF5 attributes.
+- **CPT:** continued pretraining from existing weights on unlabeled raw images.
+  `init=null` instead trains from scratch.
+- **AR:** coarse-to-fine refinement. The same transformer passes a correction
+  from the 16 nm grid to 8 nm and then 4 nm.
+- **Native consistency:** error after projecting a prediction back to the
+  grid where the image was acquired. It cannot measure missing axial detail.
+
+An **instance** is a labeled object; a **skeleton** describes its centerlines.
+A **wire mesh** represents a surface using edges. A **Gaussian** can represent
+a spatial intensity distribution. None of these is an input label or output
+of the current [intensity reconstruction model](../README.md).

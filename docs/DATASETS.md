@@ -1,0 +1,96 @@
+# Datasets
+
+## Inputs for continued pretraining
+
+The [training configuration](../configs/iso4nm_cpt.yaml) defines the split.
+Each group is a subdirectory under `data_root`. Only raw images are used:
+
+- `SNEMI3D/` (30, 6, 6 nm): train on the large contrast-corrected Kasthuri
+  crop, excluding any crop touching sections `[1049, 1305)`. Validate on
+  AC3 and AC4 contrast-corrected images.
+- `CREMI3D/` (40, 4, 4 nm): train on A, B and padded A+, B+; validate on C.
+- `MICRONS/` (40, 8, 8 nm): train on eleven listed volumes; hold out
+  `x70000_y90000` for validation.
+
+Each HDF5 file must contain a nonempty uint8 `main[Z,Y,X]` image. Spacings
+are in **ZYX** order. `resolution_zyx_nm` and `voxel_size_nm_zyx`, if present,
+must agree with the configuration. For `raw.h5`, an optional `raw.h5.norm.json`
+containing `{"min": 0, "max": 255}` sets the intensity range. Narrower ranges
+clip values outside the interval. `python -m voxeldit2.train --check` reports
+the number clipped in a small central sample of each volume.
+
+For custom file patterns each pattern must match. Exact validation paths are
+removed from training matches within a group. If two remaining paths point
+to the same file across splits, even through links or different dataset
+groups, setup fails. Keep the same raw files and sidecars throughout a run.
+Resume checks relative paths, shapes, spacings and intensity bounds, not file
+contents. Moving the whole collection to another `data_root` is supported.
+
+`--check` probes every training file and the exact fixed validation crops.
+A crop needs more than 70% nonzero voxels and a raw standard deviation above
+2. The sampler tries up to 16 locations per crop, honoring excluded sections.
+Center-sample clipping counts are reported separately from this tissue check.
+
+The [source inventory](DATASETS.csv) includes additional images and annotation
+metadata in **XYZ** order. Its source splits are not the CPT split. The notes
+below document tissue overlap and optional labels, not extra training inputs.
+
+## Reconstruction coordinates
+
+Export retains array order. `resolution_zyx_nm` gives positive output pitches;
+`source_shape_zyx` and `source_spacing_zyx_nm` describe the input. Source
+identification and `orientation` are retained where available. Native box,
+offset, pyramid level and crop indices have a `source_` prefix.
+
+For the known AC3/AC4 reversal conventions and numeric XYZ offsets,
+`origin_zyx_nm` is the outer edge of the first stored cell and
+`voxel_step_zyx_nm` is the signed output pitch. The center of cell `i`
+is `origin + (i + 0.5) * voxel_step`. Unknown orientations stay as text.
+If the source supplies no origin or bounding box, no global origin is inferred.
+`cropped_region_offset_zyx` and `cropped_region_shape_zyx` on the output
+cover every fine cell intersecting the source crop.
+
+## SNEMI3D and Kasthuri coordinates
+
+Files live in `data/SNEMI3D/` (not tracked by git), HDF5 key `main`, array order (z, y, x), uint8
+images. Image files are tagged by contrast: `_em_` = uncorrected intensities from BossDB
+`Kasthuri/em/images` (slice-mean brightness steps by a median ~15-17 grey levels between neighbouring slices, max ~80);
+`_cc_` = contrast-corrected `kasthuri2015/em/cc` (flat per-slice brightness). Label files carry no
+tag and pair with both versions. Coordinates are 6 nm voxels in the Kasthuri et al. (2015) volume as
+served by BossDB; z is the slice index of the named layer. x and y ranges below are half-open
+`[start, end)`; the AC3/AC4 z ranges list the first and last slice (inclusive), the cylinder and
+cropping z are `[start, start + depth)`.
+
+| Name | Image | Labels |
+|---|---|---|
+| AC3_em | `AC3_em_inputs.h5` | `AC3_labels.h5` |
+| AC4_em | `AC4_em_inputs.h5` | `AC4_labels.h5` |
+| AC3_cc | `AC3_cc_inputs.h5` | `AC3_labels.h5` |
+| AC4_cc | `AC4_cc_inputs.h5` | `AC4_labels.h5` |
+| SNEMI3D train | `train_em_inputs.h5` | `train_labels.h5` |
+| SNEMI3D test | `test_em_inputs.h5` | none |
+| Kasthuri cylinder (cc) | `neurons_cc_5000x2900x300_x3000_y7200_z950_volume.h5` | `neurons_5000x2900x300_x3000_y7200_z950_segmentation.h5` |
+| Kasthuri cropping (cc) | `neurons_cc_5904x4816x1848_x2512_y4432_z0_volume.h5` | none |
+
+`images` and `cc` are the same sections with the same x/y, but `cc` z = `images` z + 2 (the paper's
+AC3/AC4 bounding boxes use the `cc` numbering). Within that mapping the residual offset is under one
+6 nm voxel (the two layers were downsampled on grids about half a voxel apart).
+
+- **AC3**: x 5472-6496, y 8712-9736, `images` z 1153-1252 / `cc` z 1155-1254 (the top 100 of AC3's
+  256 slices), stored in reverse slice order. `AC3_em` is identical to SNEMI3D `test_em_inputs.h5`; its
+  slice 89 is a near-copy of slice 90 rather than the real section. `AC3_cc` slice 89 is the real
+  section, and the labels fit it better.
+- **AC4**: x 4400-5424, y 5440-6464, `images` z 1097-1196 / `cc` z 1099-1198, stored with z, y and x
+  all reversed. `AC4_em` is identical to BossDB `Kasthuri/ac4/em` (same flips); labels equal
+  `Kasthuri/ac4/neuron` up to a one-to-one relabel.
+- **SNEMI3D train / test**: the original challenge files. `test_em_inputs.h5` is identical to
+  `AC3_em_inputs.h5`. `train_em_inputs.h5` equals `AC4_em_inputs.h5` except slice 33 (a near-copy of
+  slice 34), and `train_labels.h5` is `AC4_labels.h5` with wider background borders (15 % vs 10 %).
+- **Kasthuri cylinder**: offset (x, y, z) = (3000, 7200, 950) in `kasthuri2015/em/cc`. Labels are a
+  crop of `kasthuri2015/em/3cylneuron_v1`; labels cover ~42 % of voxels (8-64 % per slice) and every
+  slice has some. The image matches `cc` at that offset with NCC 0.995 (mean |diff| 2.6 grey levels), not byte-for-byte;
+  its `.norm.json` max is 251, but the data reaches 255, so the norm does not cover values 252-255.
+- **Kasthuri cropping**: largest crop with tissue in every voxel across all slices of
+  `kasthuri2015/em/cc`: x 2512-8416, y 4432-9248, z 0-1848. Raw only, stored uncompressed with
+  (16, 256, 256) chunks. Slice 432 has a section defect (a ~0.6 % black blob near x 4450-5070,
+  y 580-975 in crop coordinates).

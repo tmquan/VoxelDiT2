@@ -1,0 +1,359 @@
+import fcntl
+import os
+
+import h5py
+import numpy as np
+import pytest
+import torch
+from omegaconf import OmegaConf
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+from voxeldit2 import VoxelDiT2
+from voxeldit2.iso4nm.datasets import Crops
+from voxeldit2.iso4nm.inference import reconstruct
+from voxeldit2.iso4nm.losses import flow_loss
+from voxeldit2.iso4nm.models import load_pixeldit2
+from voxeldit2.iso4nm.models.layers import rotary_grid
+from voxeldit2.iso4nm.modules import cpt, train
+from voxeldit2.iso4nm.transforms import FINE, measured, native_shape, observation
+from voxeldit2.train import check_inputs, load_config
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "init",
+        "init=",
+        "init=~",
+        "init=false",
+        "init=''",
+        "steps=true",
+        "val_diffusion_steps=0",
+        "val_diffusion_steps=1.5",
+        "val_diffusion_steps=true",
+        "lr=.nan",
+        "lr=.inf",
+        "workers=0.5",
+        "batch_size=0",
+        "model.ar=1",
+        "model.depth=-1",
+    ],
+)
+def test_invalid_training_override_is_rejected(override):
+    with pytest.raises(ValueError):
+        load_config("configs/iso4nm_cpt.yaml", [override])
+
+
+def test_rotary_positions_distinguish_all_three_axes():
+    with pytest.raises(ValueError, match="at least 8"):
+        load_config("configs/iso4nm_cpt.yaml", ["init=null", "model.width=16", "model.heads=4"])
+    with pytest.raises(ValueError, match="at least 8"):
+        VoxelDiT2(4, 16, 1, 4)
+    with pytest.raises(ValueError, match="at least 8"):
+        rotary_grid(2, 4, "cpu")
+    for width in (8, 80):
+        positions = rotary_grid(2, width, "cpu")
+        assert all(not torch.equal(positions[0], positions[index]) for index in (1, 2, 4))
+
+
+def test_cancelling_outliers_cannot_hide_native_error():
+    spacing = (40, 4, 4)
+    raw = torch.full((1, 1, 4, 40, 40), 0.75)
+    outliers = torch.full((1, 1, 40, 40, 40), 0.75)
+    outliers[:, :, 2] = -0.5
+    outliers[:, :, 3] = 2.0
+
+    def predictor(state, t, pitch):
+        return outliers
+
+    torch.testing.assert_close(measured(outliers, raw, spacing)[0], raw)
+    _, mae, _ = flow_loss(predictor, raw, spacing, spacing, 40, 4, 11)
+    exported = reconstruct(predictor, torch.full_like(outliers, 0.75), spacing)
+    projected, target = measured(exported, raw, spacing)
+    torch.testing.assert_close(mae, (projected - target).abs().mean())
+    assert mae > 0.01
+
+
+def test_training_path_reproduces_the_native_straight_line():
+    spacing, observed = (40, 4, 4), (40, 40, 4)
+    raw = torch.arange(4).remainder(2).float().view(1, 1, 4, 1, 1).expand(4, 1, 4, 40, 40)
+    x1 = observation(raw, spacing, observed, 40, torch.Generator().manual_seed(11))
+    degraded, _ = measured(x1, raw, spacing)
+
+    def oracle(state, t, pitch):
+        assert pitch == observed and (t < 1).any()
+        actual, target = measured(state, raw, spacing)
+        torch.testing.assert_close(
+            actual, torch.lerp(target, degraded, t[:, None, None, None, None])
+        )
+        return raw.repeat_interleave(10, dim=2)
+
+    _, mae, _ = flow_loss(oracle, raw, spacing, observed, 40, 4, 11)
+    assert mae < 1e-6
+
+
+def test_local_ema_import(tmp_path):
+    model = VoxelDiT2(2, 80, 1, 1)
+    path = tmp_path / "local.ckpt"
+    with pytest.raises(FileNotFoundError, match="init=null"):
+        load_pixeldit2(model, path)
+    kernel = torch.randn(80, 12)
+    src = {
+        "s_embedder.proj.weight": kernel,
+        "s_embedder.proj.bias": model.embed.bias,
+        "in_context_posemb": model.context,
+        "y_embedder.embedding_table.weight": torch.randn(2, 80),
+        "final_layer.norm.weight": model.norm.weight,
+        "final_layer.adaLN_modulation.1.weight": model.mod.weight,
+        "final_layer.adaLN_modulation.1.bias": model.mod.bias,
+        "final_layer.linear.weight": torch.randn(12, 80),
+        "final_layer.linear.bias": torch.randn(12),
+    }
+    for k, v in model.state_dict().items():
+        if k.startswith(("patch_blocks.", "time.")):
+            src[k.replace("time.", "t_embedder.mlp.")] = v
+    torch.save({"state_dict": {f"ema_denoiser.{k}": v for k, v in src.items()}}, path)
+    load_pixeldit2(model, path)
+    plane = torch.rand(4)
+    torch.testing.assert_close(model.embed.weight @ plane.repeat(2), kernel @ plane.repeat(3))
+
+
+@pytest.mark.parametrize(
+    "overrides,side,token_counts",
+    [([], 480, [8**3, 15**3, 30**3]), (["crop=240"], 240, [4**3, 8**3, 15**3])],
+)
+def test_isotropic_grids_and_patch_counts(overrides, side, token_counts):
+    cfg = load_config("configs/iso4nm_cpt.yaml", overrides)
+    assert cfg["crop"] == side and cfg["batch_size"] == 2
+    assert cfg["eval_every"] == 500 and cfg["val_diffusion_steps"] == 35
+    for spacing, shape in (
+        ((30, 6, 6), (side * 2 // 15, side * 2 // 3, side * 2 // 3)),
+        ((40, 4, 4), (side // 10, side, side)),
+        ((40, 8, 8), (side // 10, side // 2, side // 2)),
+    ):
+        assert native_shape(side, spacing) == native_shape(side, spacing, cover=False) == shape
+    # Exercise full H/16 shapes without allocating the volumes in CI.
+    with torch.device("meta"):
+        model = VoxelDiT2(**cfg["model"]).eval()
+        lengths = []
+        model.embed.register_forward_hook(lambda _, args, out: lengths.append(out.size(1)))
+        x = torch.empty(cfg["batch_size"], 1, *([cfg["crop"]] * 3))
+        assert model(x, 1.0, (30, 6, 6)).shape == (2, 1, side, side, side)
+        assert lengths == token_counts
+
+
+@pytest.mark.parametrize(
+    "ar,side,expected", [(False, 16, [64]), (True, 16, [1, 8, 64]), (True, 24, [8, 27, 216])]
+)
+def test_shared_transformer_fits_a_small_isotropic_pair(ar, side, expected, tiny_grids):
+    torch.manual_seed(1)
+    model = VoxelDiT2(4, 32, 2, 4, ar=ar, checkpointing=True)
+    raw = torch.arange(side).remainder(2).float().expand(2, 1, side, side, side)
+    lengths = []
+    hook = model.embed.register_forward_hook(lambda _, args, out: lengths.append(out.size(1)))
+    torch.testing.assert_close(model(raw, 1.0, FINE), raw)
+    hook.remove()
+    assert lengths == expected
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
+    losses = []
+    for _ in range(12):
+        optimizer.zero_grad()
+        loss, _, _ = flow_loss(model, raw, FINE, (8, 8, 8), side, 4, 21)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
+        optimizer.step()
+        losses.append(loss.item())
+    assert losses[-1] < losses[0] * 0.75
+    assert all(p.grad is not None for p in model.parameters())
+
+
+@pytest.fixture
+def cfg(tmp_path, tiny_grids):
+    folder = tmp_path / "EM"
+    folder.mkdir()
+    rng = np.random.default_rng(42)
+    for name in ("train", "val"):
+        with h5py.File(folder / f"{name}.h5", "w") as f:
+            f["main"] = rng.integers(0, 256, (24, 24, 24), dtype=np.uint8)
+    cfg = load_config(
+        "configs/iso4nm_cpt.yaml",
+        [
+            "crop=16",
+            "model.patch=4",
+            "model.width=32",
+            "model.heads=4",
+            "model.depth=1",
+            "init=null",
+            "steps=1",
+            "val_diffusion_steps=1",
+            "workers=0",
+            "batch_size=1",
+        ],
+    )
+    cfg.update(data_root=str(tmp_path), output=str(tmp_path / "run"))
+    cfg["datasets"] = {"EM": {"train": ["*.h5"], "val": ["val.h5"], "spacing": list(FINE)}}
+    return cfg
+
+
+@pytest.mark.parametrize("split", ["train", "val"])
+def test_check_rejects_blank_inputs_before_a_run(cfg, tmp_path, split):
+    with h5py.File(tmp_path / "EM" / f"{split}.h5", "r+") as f:
+        f["main"][:] = 0
+    with pytest.raises(ValueError, match="nonblank tissue"):
+        check_inputs(cfg)
+    assert not (tmp_path / "run").exists()
+
+
+def test_preflight_and_validation_use_identical_fixed_views(cfg, monkeypatch):
+    visited = []
+    original = Crops.__getitem__
+
+    def record(self, index):
+        if not self.training:
+            visited.append(index)
+        return original(self, index)
+
+    monkeypatch.setattr(Crops, "__getitem__", record)
+    check_inputs(cfg)
+    assert visited == list(range(8))
+    visited.clear()
+    cpt.validate(
+        VoxelDiT2(**cfg["model"]),
+        Crops(cfg, False),
+        0,
+        torch.device("cpu"),
+        None,
+        1,
+        diffusion_steps=cfg["val_diffusion_steps"],
+    )
+    assert visited == list(range(8))
+
+
+@pytest.mark.parametrize("steps", [35, 3])
+def test_validation_runs_full_trajectory_for_both_inputs_and_logs_final_volume(
+    cfg, monkeypatch, steps
+):
+    times, panels = [], []
+
+    def probe(model, state, t, spacing):
+        times.append(t)
+        return torch.full_like(state, t)
+
+    monkeypatch.setattr("voxeldit2.iso4nm.inference.predict.predict_clean", probe)
+    monkeypatch.setattr(cpt, "log_validation", lambda *args: panels.append(args[-1]))
+    train({**cfg, "val_diffusion_steps": steps}, torch.device("cpu"), 0, 1, False)
+    # Eight fixed views, each reconstructed from degraded and native inputs.
+    assert times == [i / steps for i in range(steps, 0, -1)] * 16
+    assert len(panels) == 1
+    torch.testing.assert_close(panels[0], torch.full_like(panels[0], 1 / steps))
+
+
+@pytest.mark.parametrize("fault", ["weights", "moments", "metrics"])
+def test_failed_update_never_replaces_a_good_checkpoint(cfg, tmp_path, monkeypatch, fault):
+    device = torch.device("cpu")
+    train(cfg, device, 0, 1, False)
+    last = tmp_path / "run" / "last.pt"
+    good = last.read_bytes()
+    cfg.update(steps=3, save_every=2, eval_every=2 if fault == "metrics" else 3)
+    if fault == "metrics":
+        original = cpt.reconstruction_metrics
+
+        def invalid_metrics(*args):
+            values = original(*args)
+            values["model/mae"].fill_(float("nan"))
+            return values
+
+        monkeypatch.setattr(cpt, "reconstruction_metrics", invalid_metrics)
+    else:
+        step = torch.optim.AdamW.step
+
+        def invalid_update(self, *args, **kwargs):
+            step(self, *args, **kwargs)
+            parameter = self.param_groups[0]["params"][-1]
+            with torch.no_grad():
+                if fault == "weights":
+                    parameter.fill_(float("nan"))
+                else:
+                    self.state[parameter]["exp_avg"].fill_(float("inf"))
+
+        monkeypatch.setattr(torch.optim.AdamW, "step", invalid_update)
+    with pytest.raises(FloatingPointError, match="Non-finite"):
+        train(cfg, device, 0, 1, True)
+    assert last.read_bytes() == good
+
+
+def test_extended_run_preserves_initialization_and_original_lr_curve(cfg, tmp_path):
+    cfg.update(warmup=0)
+    device = torch.device("cpu")
+    train(cfg, device, 0, 1, False)
+    for steps in (2, 4):
+        train({**cfg, "init": "unused.ckpt", "steps": steps}, device, 0, 1, True)
+        state = torch.load(tmp_path / "run" / "last.pt", map_location="cpu", weights_only=True)
+        assert state["config"]["init"] is None
+        assert OmegaConf.load(tmp_path / "run" / "config.yaml").init is None
+        assert state["schedule_steps"] == 1
+        assert state["optimizer"]["param_groups"][0]["lr"] == pytest.approx(cfg["lr"] * 0.1)
+    assert cpt._learning_rate(100001, 5e-5, 1000, 100000) == pytest.approx(5e-6)
+
+
+def test_setup_and_restart_before_first_checkpoint(cfg, tmp_path):
+    check_inputs(cfg)
+    output = tmp_path / "run"
+    assert not output.exists()
+    train_set = Crops(cfg, True)
+    assert train_set.groups[0][2] == [tmp_path / "EM" / "train.h5"]
+    torch.testing.assert_close(train_set[11][1], train_set[11][1])
+    with pytest.raises(FileExistsError, match="Unrelated"):
+        train({**cfg, "output": str(tmp_path / "EM")}, torch.device("cpu"), 0, 1, False)
+    output.mkdir()
+    OmegaConf.save(cfg, output / "config.yaml")
+    with pytest.raises(FileNotFoundError, match="No checkpoint"):
+        train(cfg, torch.device("cpu"), 0, 1, True)
+    train(cfg, torch.device("cpu"), 0, 1, False)
+    assert (output / "last.pt").is_file()
+
+
+def test_cpu_resume_rejects_conflicts_and_changed_inputs(cfg, tmp_path):
+    output = tmp_path / "run"
+    folder = tmp_path / "EM"
+    output.mkdir()
+    train(cfg, torch.device("cpu"), 0, 1, False)
+    with pytest.raises(FileExistsError):
+        train(cfg, torch.device("cpu"), 0, 1, False)
+    cfg["steps"] = 2
+    fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="Another training job"):
+            train(cfg, torch.device("cpu"), 0, 1, True)
+    finally:
+        os.close(fd)
+    with h5py.File(folder / "extra.h5", "w") as f:
+        f.create_dataset("main", shape=(24, 24, 24), dtype="u1")
+    with pytest.raises(ValueError, match="manifest"):
+        train(cfg, torch.device("cpu"), 0, 1, True)
+    (folder / "extra.h5").unlink()
+    sidecar = folder / "train.h5.norm.json"
+    sidecar.write_text('{"min": 20, "max": 230}')
+    with pytest.raises(ValueError, match="manifest"):
+        train(cfg, torch.device("cpu"), 0, 1, True)
+    sidecar.unlink()
+    train(cfg, torch.device("cpu"), 0, 1, True)
+    state = torch.load(tmp_path / "run" / "last.pt", weights_only=True)
+    assert state["step"] == 2
+    assert all(v["step"] == 2 for v in state["optimizer"]["state"].values())
+
+    events = EventAccumulator(cfg["output"]).Reload()
+    assert set(events.Tags()["scalars"]) == {
+        "train/loss",
+        "train/native_mae",
+        "train/seam",
+        "train/lr",
+        "val/EM/native_input/mae",
+    } | {
+        f"val/EM/{method}/{metric}"
+        for method in ("trilinear", "model")
+        for metric in ("mae", "psnr", "ssim")
+    }
+    panel = events.Images("val/EM/input_above_prediction")[-1]
+    assert (panel.step, panel.width, panel.height) == (2, 48, 32)

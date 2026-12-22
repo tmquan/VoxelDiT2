@@ -1,0 +1,153 @@
+"""Reverse flow and tiled HDF5 reconstruction on the 4 nm grid."""
+
+import math
+import os
+import re
+import shutil
+from contextlib import contextmanager
+from itertools import product
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import h5py
+import numpy as np
+import torch
+from tqdm import tqdm
+
+from ..datasets import intensity_range, raw_spacing
+from ..models import predict_clean, validate_crop
+from ..transforms import FINE, resample
+
+
+@torch.no_grad()
+def reconstruct(model, x1, spacing, steps=1):
+    if steps < 1:
+        raise ValueError("At least one reconstruction step required")
+    state = x1
+    for i in range(steps, 0, -1):
+        clean = predict_clean(model, state, i / steps, spacing)
+        if i == 1:
+            return clean
+        # Reverse Euler with v=(state-clean)/t and dt=-1/steps; never divide at t=0.
+        state = torch.lerp(state, clean, 1 / i)
+
+
+def tile_layout(side, patch, ar):
+    validate_crop(side, patch, ar)
+    # Advance by whole patches on every scale, keeping about 25% overlap.
+    period = patch * (4 if ar else 1)
+    if side <= period:
+        raise ValueError(
+            f"Overlapping tiles need a side larger than the {period}-voxel patch period"
+        )
+    stride = period * max(1, min((side - 1) // period, round(0.75 * side / period)))
+    return stride, (side - stride) // 2
+
+
+def _registration(raw, result, spacing):
+    """Keep the source frame distinct from indices on the new 4 nm grid."""
+    src, dst = raw.attrs, result.attrs
+    dst["resolution_zyx_nm"] = FINE
+    dst["source_shape_zyx"] = raw.shape
+    dst["source_spacing_zyx_nm"] = spacing
+    for key in ("source", "orientation", "origin_zyx_nm"):
+        if key in src:
+            dst[key] = src[key]
+    for key in (
+        "cc_box_xyz",
+        "offset_xyz",
+        "mip",
+        "cropped_region_offset_zyx",
+        "cropped_region_shape_zyx",
+    ):
+        if key in src:
+            dst[f"source_{key}"] = src[key]
+
+    # Kasthuri boxes use exclusive X/Y ends and an inclusive Z end. Use
+    # the actual shape to locate the first outer cell edge on reversed axes.
+    offset = src.get("offset_xyz")
+    box = re.fullmatch(r"x (\d+)-\d+, y (\d+)-\d+, z (\d+)-\d+", str(src.get("cc_box_xyz", "")))
+    if box and offset is None:
+        offset = tuple(map(int, box.groups()))
+    orientation = str(src.get("orientation", ""))
+    reverse = re.match(r"^([xyz](?:,\s*[xyz])*) reversed\b", orientation)
+    if not orientation or reverse:
+        flipped = np.array([axis in reverse[1] if reverse else False for axis in "zyx"])
+        dst["voxel_step_zyx_nm"] = np.where(flipped, -1, 1) * FINE
+        if offset is not None and "origin_zyx_nm" not in src:
+            dst["origin_zyx_nm"] = (np.asarray(offset)[::-1] + flipped * raw.shape) * spacing
+
+    if "cropped_region_offset_zyx" in src and "cropped_region_shape_zyx" in src:
+        start = np.asarray(src["cropped_region_offset_zyx"])
+        stop = start + src["cropped_region_shape_zyx"]
+        scale = np.asarray(spacing) / FINE
+        # Include every fine cell intersecting the source region.
+        first = np.floor(start * scale).astype(np.int64)
+        dst["cropped_region_offset_zyx"] = first
+        dst["cropped_region_shape_zyx"] = np.ceil(stop * scale).astype(np.int64) - first
+
+
+@contextmanager
+def _output(destination, shape):
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=destination.parent, suffix=".partial") as tmp:
+        with h5py.File(tmp.name, "w") as out:
+            result = out.create_dataset("main", shape, dtype="u1", chunks=True)
+            size = math.prod(
+                math.ceil(n / k) * k for n, k in zip(shape, result.chunks, strict=True)
+            )
+            required = size + max(2**20, size // 100)
+            free = shutil.disk_usage(destination.parent).free
+            if required > free:
+                raise OSError(
+                    f"Output requires {required:,} bytes including margin; {free:,} available"
+                )
+            result.attrs["complete"] = False
+            yield result
+            result.attrs["complete"] = True
+        # Publish the closed HDF5 file atomically, without replacing a concurrent export.
+        os.link(tmp.name, destination)
+
+
+@torch.inference_mode()
+def predict_volume(model, source, destination, side, spacing=None, steps=1):
+    if side < 1 or steps < 1:
+        raise ValueError("Tile size and reconstruction steps must be positive")
+    device = next(model.parameters()).device
+    model.eval()
+    validate_crop(side, model.patch, model.ar)
+    lo, hi = intensity_range(source)
+    with h5py.File(source, "r") as f:
+        raw = f["main"]
+        spacing = raw_spacing(raw, spacing)
+        shape = tuple(
+            math.ceil(n * s / h) for n, s, h in zip(raw.shape, spacing, FINE, strict=True)
+        )
+        stride, halo = (side, 0) if max(shape) <= side else tile_layout(side, model.patch, model.ar)
+        with _output(destination, shape) as result:
+            _registration(raw, result, spacing)
+            result.attrs["normalization_bounds"] = (lo, hi)
+            ranges = [range(0, n, stride) for n in shape]
+            for corner in tqdm(product(*ranges), total=math.prod(map(len, ranges)), unit="tile"):
+                src, dst, keep, offset = [], [], [], []
+                for j, n, m, s, h in zip(corner, shape, raw.shape, spacing, FINE, strict=True):
+                    # Include interpolation neighbours and preserve the global subvoxel phase.
+                    start = (j - halo) * h
+                    first = max(0, math.floor(start / s) - 1)
+                    stop = min(m, math.ceil((start + side * h) / s) + 1)
+                    src.append(slice(first, stop))
+                    offset.append(start - first * s)
+                    size = min(stride, n - j)
+                    dst.append(slice(j, j + size))
+                    keep.append(slice(halo, halo + size))
+                data = torch.as_tensor(raw[tuple(src)], device=device, dtype=torch.float32)
+                data = ((data - lo) / (hi - lo)).clamp(0, 1)
+                x1 = resample(data, spacing, FINE, (side,) * 3, offset)
+                prediction = reconstruct(model, x1[None, None], spacing, steps)[0, 0]
+                core = prediction[tuple(keep)]
+                if not torch.isfinite(core).all():
+                    raise FloatingPointError(f"Non-finite prediction at {corner}")
+                result[tuple(dst)] = (core * (hi - lo) + lo).round().byte().cpu().numpy()

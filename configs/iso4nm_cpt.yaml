@@ -1,0 +1,70 @@
+# All spacings, shapes and offsets use ZYX order. Labels are never inputs.
+data_root: data
+datasets:
+  SNEMI3D:
+    spacing:
+      - 30
+      - 6
+      - 6
+    train:
+      - neurons_cc_5904x4816x1848_x2512_y4432_z0_volume.h5
+    # Half-open section range of both padded AC3/AC4 boxes in this z0 volume.
+    exclude_z:
+      - 1049
+      - 1305
+    val:
+      - AC3_cc_inputs.h5
+      - AC4_cc_inputs.h5
+  CREMI3D:
+    spacing:
+      - 40
+      - 4
+      - 4
+    train:
+      - cremi3d_sample_A_volume.h5
+      - cremi3d_sample_B_volume.h5
+      - cremi3d_sample_A+_padded_volume.h5
+      - cremi3d_sample_B+_padded_volume.h5
+    val:
+      - cremi3d_sample_C_volume.h5
+  MICRONS:
+    spacing:
+      - 40
+      - 8
+      - 8
+    train:
+      - minnie65_mip0_4096x4096x800_x45000_y75000_z16500_volume.h5
+      - minnie65_mip0_4096x4096x800_x50000_y60000_z16000_volume.h5
+      - minnie65_mip0_4096x4096x800_x60000_y50000_z17500_volume.h5
+      - minnie65_mip0_4096x4096x800_x80000_y70000_z16500_volume.h5
+      - minnie65_mip0_4096x4096x800_x90000_y85000_z18500_volume.h5
+      - minnie65_mip0_4096x4096x800_x95000_y50000_z18500_volume.h5
+      - minnie65_mip0_4096x4096x800_x105000_y80000_z16500_volume.h5
+      - minnie65_mip0_4096x4096x800_x110000_y60000_z18000_volume.h5
+      - minnie65_mip0_4096x4096x800_x125000_y70000_z16500_volume.h5
+      - minnie65_mip0_4096x4096x800_x130000_y50000_z17000_volume.h5
+      - minnie65_mip0_4096x4096x800_x140000_y80000_z17500_volume.h5
+    val:
+      - minnie65_mip0_4096x4096x800_x70000_y90000_z17000_volume.h5
+
+crop: 480  # isotropic grid side in voxels: 240 or 480
+model:
+  patch: 16
+  width: 1280
+  depth: 32
+  heads: 16
+  ar: true
+  checkpointing: true
+
+init: weights/pixeldit2_h16_in256_ep600.ckpt  # local H/16 EMA; explicitly set init=null for scratch
+output: outputs/cpt
+seed: 42
+batch_size: 2    # per GPU
+workers: 2
+steps: 100000
+lr: 0.00005
+warmup: 1000
+log_every: 10
+eval_every: 500
+val_diffusion_steps: 35  # reverse Euler steps per validation volume
+save_every: 1000

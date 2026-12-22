@@ -1,1 +1,217 @@
 # VoxelDiT2
+
+Self-supervised electron microscopy (EM) reconstruction on a **4 nm isotropic
+output grid**. One 3D diffusion transformer predicts voxel intensity corrections.
+There is no separate encoder, decoder or segmentation head. Training and
+inference use local files only. See [installation](INSTALLATION.md) for
+dependencies, [data](docs/DATASETS.md) and initialization weights.
+
+## Code map
+
+The [iso4nm package](voxeldit2/iso4nm) contains:
+
+- `datasets/` and `transforms/`: lazy HDF5 crops, degradation and physical resampling.
+- `models/`: transformer layers, network and PixelDiT2 weight import.
+- `modules/cpt.py`, `losses/` and `metrics/`: distributed training, flow loss and native-grid evaluation.
+- `callbacks/tensorboard.py` and `inference/`: event logging, reverse flow and tiled prediction.
+
+The config stays in [configs/](configs), and [tests/iso4nm/](tests/iso4nm)
+mirrors the task. `from voxeldit2 import VoxelDiT2` remains the public model import.
+
+## Environment setup
+
+Run the commands from the project root in Bash. `PYTHONPATH="$(pwd)"` makes
+the local package available to each worker without an editable install.
+Skip environment creation if `voxel` already exists.
+
+```bash
+conda create -y -n voxel python=3.15 pip hdf5 pkgconfig
+conda activate voxel
+
+pip install uv==0.14.0
+uv pip install --index https://download.pytorch.org/whl/cu134 torch==2.15.0+cu134
+HDF5_DIR="$CONDA_PREFIX" uv pip install -r requirements.txt
+```
+
+Supply the [raw volumes](docs/DATASETS.md) under `data/` and the local
+initializer at `weights/pixeldit2_h16_in256_ep600.ckpt`. See
+[installation](INSTALLATION.md) for alternative paths and CPU tests.
+
+## Continued pretraining (CPT)
+
+For a persistent session, start `tmux new -s voxel-cpt` from the project root.
+The script takes a YAML path with `--config`. The examples use
+[iso4nm_cpt.yaml](configs/iso4nm_cpt.yaml).
+
+### Check inputs without starting training
+
+```bash
+conda activate voxel
+
+CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
+OMP_NUM_THREADS=2 \
+PYTHONPATH="$(pwd)" \
+python scripts/train.py --config configs/iso4nm_cpt.yaml --check
+```
+
+The check validates the local weights, checks split membership, samples a
+usable training crop from every source and replays all fixed validation crops.
+For the default run, confirm 16 training volumes, 4 validation volumes and
+8 visible CUDA devices before continuing.
+
+### Full CPT: 8 GPUs, 100,000 steps
+
+`CUDA_VISIBLE_DEVICES` selects GPUs 0–7. `torchrun` starts one worker per GPU.
+The trainer uses local weights, so `HF_HUB_DISABLE_XET` is optional.
+
+```bash
+conda activate voxel
+set -o pipefail
+
+CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
+HF_HUB_DISABLE_XET=1 \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+OMP_NUM_THREADS=2 \
+PYTHONPATH="$(pwd)" \
+torchrun --standalone --nproc-per-node=8 scripts/train.py \
+  --config configs/iso4nm_cpt.yaml 2>&1 | tee -a cpt.log
+```
+
+Detach with `Ctrl-b d`; reattach with `tmux attach -t voxel-cpt`.
+For a single GPU, select `CUDA_VISIBLE_DEVICES="0"` and replace
+`torchrun --standalone --nproc-per-node=8` with `python`.
+
+The only supported isotropic crop sizes are **480³** (default) and **240³**.
+For the smaller grid, add `crop=240` to both the check and training commands
+before any redirection. Use a separate run directory for each grid, and
+resume with the original crop size.
+
+[Defaults](configs/iso4nm_cpt.yaml): local PixelDiT2-H/16 weights, 16³-voxel
+patches, BF16 mixed precision, 2 crops/GPU and 100,000 optimizer steps.
+Global batch size on eight GPUs is 16.
+
+Validation runs every 500 training steps and at the end. Each validation
+volume uses **35 reverse diffusion steps** (`val_diffusion_steps=35`).
+For a quick smoke test, add `val_diffusion_steps=1` before `2>&1`.
+This changes reconstruction cost, not the validation interval (`eval_every`).
+
+Each diffusion step uses the same transformer to refine 120³ → 240³ → 480³
+(27,000 fine tokens) or 60³ → 120³ → 240³ (3,375 fine tokens). The 60³ and
+120³ intermediate grids are padded to 64³ and 128³ respectively, then
+trimmed back before upsampling.
+Use `model.ar=false output=outputs/single` for the single-scale baseline.
+Custom attention heads need at least 8 channels per head, divisible by 4,
+so the position encoding covers all three axes.
+For nondefault paths, append `data_root=/path/to/data init=/path/to/model.ckpt`
+to **both** commands before any redirection. Only `init=null` requests scratch training.
+
+### Checkpoints and resume
+
+The first step, every 1,000 steps and the final step save `outputs/cpt/last.pt`.
+Allow ~24 GB for two snapshots. The checkpoint contains model and optimizer
+state, step, original learning-rate schedule, config, GPU count and resolved
+input manifest. Only one job can write a run directory at a time. Nonfinite
+loss, validation metrics, weights or optimizer state stop the workers before
+the last good checkpoint is replaced.
+
+Resume with the same GPU count, settings and data. The original initialization
+weights are not needed for resume:
+
+```bash
+conda activate voxel
+set -o pipefail
+
+CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
+HF_HUB_DISABLE_XET=1 \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+OMP_NUM_THREADS=2 \
+PYTHONPATH="$(pwd)" \
+torchrun --standalone --nproc-per-node=8 scripts/train.py \
+  --config configs/iso4nm_cpt.yaml --resume 2>&1 | tee -a cpt.log
+```
+
+If interrupted before the first checkpoint, repeat the original command without
+`--resume`. Use a new `output=...` for different settings. Older checkpoints
+without a data manifest still work for inference, but cannot safely resume.
+To extend a run, add `steps=200000` to the resume command. The original
+initializer is retained as metadata and the original learning-rate curve is
+preserved. Beyond its end, training holds the final rate.
+
+## TensorBoard
+
+Run `tensorboard --logdir outputs/cpt` in the `voxel` environment. If you
+changed `output=...`, use that directory instead. Rank zero writes:
+
+- **Training** (first step, every 10 steps and final step): `train/loss`,
+  `train/native_mae`, `train/seam` and `train/lr`. The loss is native MSE +
+  0.1 × native MAE + 0.05 × patch-boundary penalty.
+- **Validation** (every 500 steps and final step): `val/{dataset}/{method}/{metric}`
+  compares `model` with `trilinear` using `mae`, `psnr` and `ssim` after
+  synthetic degradation. `val/{dataset}/native_input/mae` separately measures
+  consistency with the original observations without degrading the input.
+- **Images** (at validation): `val/{dataset}/input_above_prediction` shows
+  central XY, XZ and YZ slices, left to right. The upper row is the degraded
+  input and the lower row is the final reconstruction used for scoring.
+
+The default split uses eight fixed crops per dataset regardless of GPU count.
+Both the degraded and native inputs use the configured diffusion step count.
+Metrics average those crops; images use the first crop. Step timing is printed
+to the console, not TensorBoard.
+
+## What is supervised
+
+All arrays and pitch tuples are **ZYX**. The loader samples raw uint8 `main`
+HDF5 crops, balanced across SNEMI3D/Kasthuri, CREMI3D and MICrONS. It holds out
+AC3/AC4 (including their section range in the large training volume), CREMI C
+and the MICrONS x70000/y90000 crop. Input files are read-only. Intensities
+outside `.h5.norm.json` bounds are clipped; without a sidecar the range is
+0–255. `--check` reports clipping on a center sample, not the whole volume.
+
+At 4 nm spacing, 480³ covers 1,920 nm per axis: 64×320×320, 48×480×480 or
+48×240×240 native cells respectively. The 240³ grid covers 960 nm per axis:
+32×160×160, 24×240×240 or 24×120×120. Upsampling uses cell centres and physical pitches,
+not ratios of rounded array sizes. Reduction integrates cell overlap.
+
+On anisotropic data we degrade a measured in-plane axis, permute axes and
+their pitches together, and add noise. Some batches keep the native pitch.
+The flow starts at the interpolated observation (`t=1`). Its clean endpoint
+(`t=0`) averages back to the original measurements. Whole-cell ratios use
+repetition; fractional ratios use a correction computed from cell overlaps.
+Shared cells can require values outside `[0,1]` in this internal coordinate.
+It is not a fine-resolution label.
+
+Training and every reverse step bound predicted intensities to `[0,1]` before
+averaging or integration. The loss scores only fully covered measured cells.
+A separate penalty discourages discontinuities in the correction across token boundaries.
+True 4 nm isotropic inputs can instead be degraded to any of the seven coarser
+acquisitions and supervised directly.
+
+Native-grid MAE, PSNR and SSIM measure recovery after synthetic degradation.
+They cannot establish 4 nm axial resolving power from 30–40 nm sections.
+
+## Tiled reconstruction
+
+```bash
+conda activate voxel
+
+CUDA_VISIBLE_DEVICES="0" \
+PYTHONPATH="$(pwd)" \
+python -m voxeldit2.inference data/SNEMI3D/AC3_cc_inputs.h5 outputs/AC3_4nm.h5 \
+  --checkpoint outputs/cpt/last.pt --steps 1
+```
+
+For files without pitch metadata, supply `--spacing Z Y X` in nm. Standalone
+inference defaults to one step; use `--steps 35` to match the default validation
+sampler. The checkpoint selects the tile size. With H/16 and AR, 480³ tiles
+advance 384 voxels with a 48-voxel margin per side; 240³ tiles advance 192
+with a 24-voxel margin. The full output shape follows the source extent.
+The new uint8 `main` dataset records output and input spacing, normalization
+bounds, [source registration](docs/DATASETS.md#reconstruction-coordinates) and
+completion. The final name appears only after the file closes;
+existing destinations are never replaced. Use a filesystem supporting hard
+links and enough space for uncompressed chunks and a safety margin (over
+500 GiB for a full MICrONS stack).
+
+The architecture builds on *PixelDiT2: Representation-Grounded Pixel Diffusion
+Transformers* (arXiv:2609.24919). The [source license](LICENSE) does not grant
+rights to separately supplied datasets or weights. Preserve their terms and notices.

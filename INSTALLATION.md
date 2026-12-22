@@ -1,78 +1,71 @@
 # VoxelDiT2 installation
 
-Set up Python 3.15, CUDA-enabled PyTorch and local EM data access from this
-checkout. No other repository is required. The current checkout has no
-installable Python package or training entry point.
+Run these commands from the directory containing `configs/`, `voxeldit2/`
+and [requirements.txt](requirements.txt). No editable install is needed.
+The tested platform is Linux x86-64, Python 3.15.3 and PyTorch 2.15.0+cu134.
+For training, use a CUDA 13.4 compatible driver and GPUs with BF16 support.
+The output filesystem must support file locking and hard links.
 
-Tested on Linux x86-64 with Python 3.15.3 and PyTorch 2.15.0+cu134. You need
-Git, conda, an NVIDIA driver supporting CUDA 13.4, a C compiler and `pkg-config`.
+## 1. Install the runtime
 
-## 1. Connect the EM data
-
-Run once, skipping the clone if you already have the repository. The link
-does not copy the datasets or replace an existing directory.
-
-```bash
-cd "$HOME"
-git clone https://github.com/tmquan/VoxelDiT2.git
-cd "$HOME/VoxelDiT2"
-test -d "$HOME/data" && ln -sT "$HOME/data" data
-test -L data && test data -ef "$HOME/data"
-```
-
-The local HDF5 images are under `data/SNEMI3D/`, `data/CREMI3D/` and
-`data/MICRONS/`. The check below reads a single raw voxel, not a label.
-
-## 2. Create the `voxel` environment
-
-If `voxel` already exists, skip the creation command. HDF5 is needed to
-build `h5py` from source on Python 3.15.
+Skip `conda create` if `voxel` already exists. Install the CUDA build separately
+so the CUDA wheel index does not select versions of unrelated packages.
+Building `h5py` from source needs HDF5, a C compiler and `pkg-config`.
 
 ```bash
 conda create -y -n voxel python=3.15 pip hdf5 pkgconfig
 conda activate voxel
 python -m pip install uv==0.14.0
 
+"$CONDA_PREFIX/bin/uv" pip install --python "$CONDA_PREFIX/bin/python" \
+  --index https://download.pytorch.org/whl/cu134 torch==2.15.0+cu134
 HDF5_DIR="$CONDA_PREFIX" "$CONDA_PREFIX/bin/uv" pip install \
-  --python "$CONDA_PREFIX/bin/python" \
-  --index https://download.pytorch.org/whl/cu134 --index-strategy unsafe-best-match \
-  torch==2.15.0+cu134 torchvision==0.29.2+cu134 \
-  pytorch-lightning==2.6.6 torchmetrics==1.9.0 monai==1.6.2 einops==0.8.2 \
-  hydra-core==1.3.8 omegaconf==2.3.1 numpy==2.5.5 scipy==1.18.1 \
-  h5py==3.16.0 tifffile==2026.11.16 tensorboard==2.21.0 \
-  timm==1.0.31 huggingface_hub==2.4.0 safetensors==0.8.0 \
-  rich==15.0.0 tqdm==4.70.1 pytest==9.2.0 scikit-learn==1.9.1
+  --python "$CONDA_PREFIX/bin/python" -r requirements.txt
 "$CONDA_PREFIX/bin/uv" pip check --python "$CONDA_PREFIX/bin/python"
 ```
 
-The explicit paths avoid picking up a user-wide `uv` or another interpreter.
-The index strategy lets `uv` resolve the pinned builds across the official
-PyTorch wheel index and PyPI. Use it only with trusted indexes.
-
-## 3. Verify the environment and EM data
+Optional: run the CPU tests. They generate small temporary volumes and do
+not require any real data, model weights or network access.
 
 ```bash
-cd "$HOME/VoxelDiT2"
-conda activate voxel
-python - <<'PY'
-import os, sys
-from pathlib import Path
-import einops, h5py, huggingface_hub, hydra, monai, numpy, pytorch_lightning
-import safetensors, scipy, tensorboard, timm, torch, torchvision
-
-assert sys.version_info[:2] == (3, 15) and sys.prefix == os.environ["CONDA_PREFIX"]
-assert torch.cuda.is_available(), "Check the NVIDIA driver and CUDA wheel"
-x = torch.randn(32, 32, device="cuda", requires_grad=True)
-(x @ x.T).mean().backward()
-assert torch.isfinite(x.grad).all()
-root = Path("data")
-assert root.is_symlink() and root.samefile(Path.home() / "data")
-with h5py.File(root / "SNEMI3D/AC4_em_inputs.h5", "r") as f:
-    print("EM (z,y,x):", f["main"].shape, "first voxel:", f["main"][0, 0, 0])
-print(sys.executable, torch.__version__, "CUDA", torch.version.cuda)
-PY
+"$CONDA_PREFIX/bin/uv" pip install --python "$CONDA_PREFIX/bin/python" pytest==9.2.0
+OMP_NUM_THREADS=2 python -m pytest -q
 ```
 
-Expect `uv pip check` to report compatible packages and the Python check to
-print the AC4 shape `(100, 1024, 1024)`, the interpreter under `envs/voxel`,
-and CUDA `13.4`. In a new terminal, run `conda activate voxel` again.
+## 2. Supply local data and weights
+
+`data/`, `weights/` and `outputs/` are local, ignored paths. `data/` can
+be a directory or a symlink. The default [configuration](configs/iso4nm_cpt.yaml)
+lists the required raw files under `SNEMI3D/`, `CREMI3D/` and `MICRONS/`.
+For another collection, make a local YAML with the appropriate spacing and
+disjoint training and validation files. See [data conventions](docs/DATASETS.md).
+
+For continued pretraining, supply a licensed PixelDiT2-H/16 EMA checkpoint at
+`weights/pixeldit2_h16_in256_ep600.ckpt` or pass `init=/path/to/model.ckpt`.
+The loader expects a PyTorch `state_dict` with `ema_denoiser.*` tensors.
+It adapts the RGB input and output weights to grayscale voxel patches and
+checks the transformer weights strictly. It never downloads a model.
+
+`init=null` explicitly starts from random weights. `--resume` instead loads
+the full training state from `output/last.pt`.
+
+## 3. Verify before launching
+
+Run one of these checks. Use the same overrides when launching training.
+
+```bash
+python -m voxeldit2.train --check
+python -m voxeldit2.train --check data_root=/path/to/data init=/path/to/model.ckpt
+```
+
+The default check should report 16 training and 4 validation volumes. It
+checks weight shapes, volume headers, file identity across splits and
+normalization. It uses the training crop filter on each source and reads
+the same 24 validation crops as the default run. It reports visible CUDA
+devices without starting a GPU step or writing a checkpoint.
+For a short end-to-end check, use a fresh output directory and one diffusion
+step per validation volume instead of the [full CPT default of 35](README.md):
+
+```bash
+PYTHONPATH="$(pwd)" python scripts/train.py steps=2 val_diffusion_steps=1 output=outputs/check
+```

@@ -1,0 +1,48 @@
+"""Import the single-stream DiT from a local PixelDiT2-H/16 EMA checkpoint."""
+
+from pathlib import Path
+
+import torch
+
+
+def load_pixeldit2(model, source):
+    source = Path(source).expanduser()
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"Missing local weights: {source}. Set init=/path/to/model.ckpt "
+            "for CPT or init=null to train from scratch."
+        )
+    ckpt = torch.load(source, weights_only=True, map_location=model.embed.weight.device, mmap=True)
+    weights = {
+        k.removeprefix("ema_denoiser."): v
+        for k, v in ckpt.get("state_dict", {}).items()
+        if k.startswith("ema_denoiser.")
+    }
+    if "s_embedder.proj.weight" not in weights:
+        raise ValueError(f"{source} is not an EMA initializer. Use --resume for last.pt.")
+    p, width = model.patch, model.embed.out_features
+    kernel = weights["s_embedder.proj.weight"]
+    if kernel.shape != (width, 3 * p * p) or model.head_dim != 80:
+        raise ValueError("PixelDiT2 requires H/16 geometry. Use init=null for a scratch model.")
+    # A depth-constant grey stack should embed identically to a replicated RGB image.
+    grey = kernel.reshape(width, 3, p * p).sum(1)
+    state = {
+        "embed.weight": grey.repeat(1, p) / p,
+        "embed.bias": weights["s_embedder.proj.bias"],
+        "context": weights["in_context_posemb"],
+        "null": weights["y_embedder.embedding_table.weight"][-1:],
+        "norm.weight": weights["final_layer.norm.weight"],
+        "geometry.weight": torch.zeros_like(model.geometry.weight),
+    }
+    for key, value in weights.items():
+        if key.startswith("patch_blocks."):
+            state[key] = value
+        elif key.startswith("t_embedder.mlp."):
+            state[key.replace("t_embedder.mlp.", "time.")] = value
+    for part in ("weight", "bias"):
+        state[f"mod.{part}"] = weights[f"final_layer.adaLN_modulation.1.{part}"]
+        rgb = weights[f"final_layer.linear.{part}"].unflatten(0, (p * p, 3))
+        # Start the new residual readout near identity, not with a 2D image in every plane.
+        state[f"out.{part}"] = torch.cat([rgb.mean(1)] * p) * 0.01
+    model.load_state_dict(state, strict=True)
+    return source

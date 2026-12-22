@@ -1,0 +1,194 @@
+from types import SimpleNamespace
+
+import h5py
+import numpy as np
+import pytest
+import torch
+
+from voxeldit2 import VoxelDiT2, inference
+from voxeldit2.iso4nm.datasets import raw_spacing
+from voxeldit2.iso4nm.inference import predict_volume, reconstruct
+from voxeldit2.iso4nm.inference.predict import tile_layout
+from voxeldit2.iso4nm.transforms import (
+    FINE,
+    clean_lift,
+    measured,
+    native_shape,
+    observation,
+    resample,
+)
+
+
+def test_euler_time_direction():
+    times = []
+
+    def oracle(state, t, spacing):
+        times.append(t)
+        return torch.full_like(state, 0.25)
+
+    x = torch.ones(1, 1, 4, 4, 4)
+    torch.testing.assert_close(reconstruct(oracle, x, FINE, 4), x * 0.25)
+    assert times == [1, 0.75, 0.5, 0.25]
+    with pytest.raises(ValueError):
+        reconstruct(oracle, x, FINE, 0)
+
+
+@pytest.mark.parametrize("spacing", [(40, 4, 4), (30, 6, 6)])
+def test_every_reverse_step_matches_the_measured_training_path(spacing):
+    side = 80
+    shape = native_shape(side, spacing)
+    planes = torch.arange(shape[0]).remainder(2).float()
+    if spacing[0] == 30:
+        planes = 0.1 + planes * 0.8
+    raw = planes.view(1, 1, -1, 1, 1).expand(1, 1, *shape)
+    clean = clean_lift(raw, spacing, side)
+    observed = (spacing[0], spacing[0], spacing[2])
+    x1 = observation(raw, spacing, observed, side)
+    times = []
+
+    def oracle(state, t, pitch):
+        assert pitch == observed
+        times.append(t)
+        torch.testing.assert_close(state, torch.lerp(clean, x1, t))
+        projected, target = measured(state, raw, spacing)
+        baseline, _ = measured(x1, raw, spacing)
+        torch.testing.assert_close(projected, torch.lerp(target, baseline, t))
+        return clean
+
+    torch.testing.assert_close(reconstruct(oracle, x1, observed, 4), clean)
+    assert times == [1, 0.75, 0.5, 0.25]
+
+
+def test_every_reverse_estimate_is_bounded_before_blending():
+    def too_bright(state, t, spacing):
+        assert state.amin() >= 0 and state.amax() <= 1
+        return torch.full_like(state, 5.0)
+
+    x = torch.ones(1, 1, 4, 4, 4)
+    torch.testing.assert_close(reconstruct(too_bright, x, FINE, 4), x)
+
+
+def test_production_tile_sizes():
+    assert tile_layout(240, 16, True) == (192, 24)
+    assert tile_layout(480, 16, True) == (384, 48)
+    with pytest.raises(ValueError, match="240 or 480"):
+        tile_layout(256, 16, True)
+
+
+def test_inference_rejects_unsupported_checkpoint_grid_before_loading_model(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "old.pt"
+    torch.save({"config": {"crop": 256, "model": {"patch": 16, "ar": True}}}, checkpoint)
+    monkeypatch.setattr(
+        "sys.argv", ["inference", "input.h5", "out.h5", "--checkpoint", str(checkpoint)]
+    )
+    with pytest.raises(ValueError, match="240 or 480"):
+        inference.main()
+
+
+def test_overlap_save_preserves_phase_and_protects_files(tmp_path, tiny_grids):
+    src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
+    spacing = (30, 6, 6)
+    data = np.random.default_rng(9).integers(0, 256, (5, 19, 25), dtype=np.uint8)
+    with h5py.File(src, "w") as f:
+        raw = f.create_dataset("main", data=data)
+        raw.attrs["resolution_zyx_nm"] = spacing
+        with pytest.raises(ValueError, match="conflicts"):
+            raw_spacing(raw, FINE)
+        raw.attrs["complete"] = False
+        with pytest.raises(ValueError, match="incomplete"):
+            raw_spacing(raw)
+        raw.attrs["complete"] = True
+    model = VoxelDiT2(8, 32, 1, 4)
+    predict_volume(model, src, dst, 32)
+    expected = resample(torch.from_numpy(data).float(), spacing, FINE, (38, 29, 38))
+    with h5py.File(dst, "r") as f:
+        assert f["main"].attrs["complete"]
+        assert tuple(f["main"].attrs["resolution_zyx_nm"]) == FINE
+        assert tuple(f["main"].attrs["normalization_bounds"]) == (0, 255)
+        np.testing.assert_allclose(f["main"][:], expected.numpy(), atol=0.501)
+    with pytest.raises(FileExistsError):
+        predict_volume(model, src, dst, 32)
+
+
+@pytest.mark.parametrize(
+    "orientation, origin, step",
+    [
+        ("z reversed", (1020, 120, 60), (-4, 4, 4)),
+        ("z, y, x reversed (matches native)", (1020, 168, 108), (-4, -4, -4)),
+    ],
+)
+def test_registration_and_native_crop_survive_export(
+    tmp_path, orientation, origin, step, tiny_grids
+):
+    src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
+    box = "x 10-18, y 20-28, z 30-33"
+    with h5py.File(src, "w") as f:
+        d = f.create_dataset("main", shape=(4, 8, 8), dtype="u1")
+        d.attrs["orientation"] = orientation
+        d.attrs["cc_box_xyz"] = box
+        d.attrs["voxel_size_nm_zyx"] = (30, 6, 6)
+        d.attrs["source"] = "native"
+        d.attrs["cropped_region_offset_zyx"] = (1, 1, 1)
+        d.attrs["cropped_region_shape_zyx"] = (1, 2, 2)
+    predict_volume(VoxelDiT2(8, 32, 1, 4), src, dst, 32)
+    with h5py.File(dst, "r") as f:
+        attrs = f["main"].attrs
+        assert attrs["orientation"] == orientation and attrs["source"] == "native"
+        assert attrs["source_cc_box_xyz"] == box
+        assert tuple(attrs["source_shape_zyx"]) == (4, 8, 8)
+        assert tuple(attrs["origin_zyx_nm"]) == origin
+        assert tuple(attrs["voxel_step_zyx_nm"]) == step
+        assert tuple(attrs["source_cropped_region_offset_zyx"]) == (1, 1, 1)
+        assert tuple(attrs["source_cropped_region_shape_zyx"]) == (1, 2, 2)
+        assert tuple(attrs["cropped_region_offset_zyx"]) == (7, 1, 1)
+        assert tuple(attrs["cropped_region_shape_zyx"]) == (8, 4, 4)
+
+
+@pytest.mark.parametrize("side", [32, 48, 64])
+def test_small_ar_tiles_cannot_silently_shift_coarse_patches(side, tiny_grids):
+    with pytest.raises(ValueError, match="64-voxel patch period"):
+        tile_layout(side, 16, True)
+
+
+def test_small_single_volume_needs_no_overlap(tmp_path, tiny_grids):
+    model = VoxelDiT2(16, 32, 1, 4, ar=True)
+    src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
+    with h5py.File(src, "w") as f:
+        f["main"] = np.full((16, 16, 32), 128, np.uint8)
+    predict_volume(model, src, dst, 32, FINE)
+    with h5py.File(dst, "r") as f:
+        np.testing.assert_array_equal(f["main"][:], 128)
+    with pytest.raises(ValueError, match="Overlapping tiles"):
+        predict_volume(model, src, tmp_path / "reject.h5", 16, FINE)
+    assert not (tmp_path / "reject.h5").exists()
+
+
+def test_nonzero_patch_bias_keeps_phase_between_tiles(tmp_path, tiny_grids):
+    model = VoxelDiT2(4, 32, 1, 4, ar=True)
+    with torch.no_grad():
+        model.out.bias.copy_(torch.tensor([0.0, 0.1, 0.0, -0.1]).repeat(16))
+    src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
+    with h5py.File(src, "w") as f:
+        f["main"] = np.full((10, 10, 48), 128, np.uint8)
+    predict_volume(model, src, dst, 24, FINE)
+    with h5py.File(dst, "r") as f:
+        line = f["main"][0, 0]
+        assert np.ptp(line) > 0
+        np.testing.assert_array_equal(line[:16], line[16:32])
+
+
+def test_failed_export_does_not_publish_output(tmp_path, monkeypatch, tiny_grids):
+    src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
+    with h5py.File(src, "w") as f:
+        f["main"] = np.full((16, 16, 16), 128, np.uint8)
+    model = VoxelDiT2(4, 32, 1, 4)
+    with monkeypatch.context() as m:
+        m.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=16**3))
+        with pytest.raises(OSError, match="available"):
+            predict_volume(model, src, dst, 16, FINE)
+    assert not dst.exists()
+    with torch.no_grad():
+        model.out.bias.fill_(float("nan"))
+    with pytest.raises(FloatingPointError):
+        predict_volume(model, src, dst, 16, FINE)
+    assert list(tmp_path.iterdir()) == [src]
