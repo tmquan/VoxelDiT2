@@ -70,7 +70,7 @@ On fresh starts and resumes, Lightning shows **Sanity Checking** before the
 first optimizer update. By default it checks the first two validation groups
 (`num_sanity_val_steps=2`): SNEMI3D and CREMI3D. Each worker runs one fixed
 crop per group through both reconstruction paths with `val_diffusion_steps`
-(default 1) and a final measurement correction. This runs the model, unlike `--check`.
+(default 1), plus a rotated native-input pass. This runs the model, unlike `--check`.
 
 Sanity checks do not advance the step, save checkpoints or log TensorBoard
 metrics. Scheduled validation still covers every group.
@@ -87,7 +87,7 @@ CUDA_VISIBLE_DEVICES="0" \
 OMP_NUM_THREADS=2 \
 PYTHONPATH="$(pwd)" \
 python scripts/train.py --config configs/iso4nm_cpt.yaml \
-  steps=2 output=outputs/check
+  steps=2 rotation_every=1 section_dropout=1 output=outputs/check
 ```
 
 ### Full CPT: 8 GPUs, 100,000 steps
@@ -158,10 +158,18 @@ Only the literal `init=null` override requests scratch training.
   synthetic degradation. Resume keeps the previous best, even if it is newer
   than `last.pt`. Sanity checks and native-input consistency never select weights.
 
-Both files live in `output` (default `outputs/cpt`). Allow about 30 GB for
+Both files live in `output` (default `outputs/cpt`). Allow about 35 GB for
 checkpoints including temporary files, plus room for TensorBoard logs. Only one
 job can write a run directory at a time. Nonfinite loss, validation metrics,
 weights or optimizer state stop the workers before replacing good checkpoints.
+
+**Upgrading a running CPT job:** wait for a completed `last.pt` save, stop the
+old process, then rerun the full `--resume` command above. The model, AdamW and
+step continue. The first successful masked validation preserves the old
+`best.pt` as `best_unmasked.pt` before starting a new ranking. The two scores
+are not directly comparable; look for `val/protocol` in TensorBoard. After the
+upgrade, keep `section_dropout`, `rotation_weight` and `rotation_every` unchanged
+when resuming.
 
 The first loss is printed **before** the first save. Wait for
 `Saved outputs/cpt/last.pt at step 1` in `cpt.log` before stopping. `last.pt.tmp` is
@@ -192,8 +200,12 @@ Run `tensorboard --logdir outputs/cpt` in the `voxel` environment. If you
 changed `output=...`, use that directory instead. Rank zero writes:
 
 - **Training** (first step, every 10 steps and final step): `train/loss`,
-  `train/native_mae`, `train/seam` and `train/lr`. The loss is native MSE +
-  0.1 × native MAE + 0.05 × patch-boundary penalty.
+  `train/native_mae`, `train/seam` and `train/lr`. The loss is valid native MSE +
+  0.1 × valid native MAE + 0.05 × patch-boundary penalty, plus the weighted
+  rotation error on probe steps. `train/rotation_mae` averages only probes.
+  `train/section_dropout_fraction` is the fraction of crops with a synthetic gap.
+- **Excluded targets**: `train/invalid_fraction` and `val/{dataset}/invalid_fraction`
+  count detected defects and all black native targets, not synthetic gaps.
 - **Validation** (every 500 steps and final step): `val/{dataset}/{method}/{metric}`
   reports `mae`, `psnr` and `ssim` after synthetic degradation. Compare `model`
   (before correction) and `corrected` (the exported method) with `trilinear`
@@ -201,7 +213,9 @@ changed `output=...`, use that directory instead. Rank zero writes:
   same final correction, without a model). Lower `val/mean_corrected_mae` is better.
 - **Input consistency**: `val/{dataset}/native_input/mae` and `corrected_mae`
   measure agreement before and after correction with no synthetic degradation.
-  A small error here does not show that missing detail was recovered.
+  `val/{dataset}/native_input/rotation_mae` compares the 4 nm prediction to an
+  inverse-rotated prediction before correction, cycling rotation planes by view.
+  Neither agreement nor equivariance proves that missing detail was recovered.
 - **Images** (each epoch end, normally every 500 steps and at the final step):
   `train/{dataset}/input_above_prediction` and `val/{dataset}/input_above_prediction`.
   Each panel labels its central **XY, XZ, YZ** slices from left to right.
@@ -212,14 +226,16 @@ Training rows, top to bottom: noisy observation `x1`, actual model input
 `x(t)` at the sampled diffusion time, single-pass denoised estimate, and
 measured EM. Axes follow the training augmentation. Rank zero keeps only
 the first crop's 2D slices for each dataset it sees that epoch. The estimate
-comes from the original training pass before its update, with no extra inference.
+comes from the original training pass before its update. `Synthetic gap` gives
+the augmented axis and zero-based index of an intentionally withheld section.
 
 Validation rows: degraded input `x1`, corrected denoised output and measured EM.
 Metrics average eight fixed crops per dataset by default; images show the first
 one. In both panels the measured EM is displayed on the 4 nm grid by nearest
-cell, not as 4 nm ground truth. Both validation paths use the same diffusion
-step count. Sanity checks write no images. Step timing goes to the status log,
-not TensorBoard.
+cell, not as 4 nm ground truth. If a crop has excluded targets, the extra **Valid
+targets** row shows excluded regions in black. All validation passes use the
+same diffusion step count. Sanity checks write no images. Step timing goes to
+the status log, not TensorBoard.
 
 ## What is supervised
 
@@ -243,19 +259,41 @@ or without a 90° turn in an equal-spacing plane. The plane can be XY, XZ
 or YZ after the shuffle. Smaller batches sample without replacement. If all
 three pitches differ, only the eight flips preserve the shared grid.
 
-The loader reorients the native crop before generating both the target and
-the noisy observation. It never duplicates the batch or interpolates a
-rotation. Validation, sanity checks and inference keep the original orientation.
-On anisotropic data we degrade a measured in-plane axis and add noise.
-Some batches keep the native pitch.
+The loader [checks for section defects](docs/DATASETS.md#section-defects)
+before normalization. It rejects heavily damaged training crops and reorients
+the validity mask with the image. Real gaps are seeded from valid neighbouring
+sections for the model input only. They are not labels or constraints. A
+degraded cell touching any invalid measurement is also excluded from correction.
+
+Training and validation always exclude native target voxels at or below the
+normalization floor from MAE and MSE, even isolated black pixels. Only the
+remaining voxels count in the denominator. A partial gap does not discard
+healthy tissue in the same section. Neither a black prediction nor a synthetic
+gap in the input can hide an error against a valid target.
+
+On anisotropic data we degrade a measured in-plane axis and add noise; some
+batches keep the native pitch. With `section_dropout=0.1`, each eligible training
+crop has a 10% chance of replacing one intact interior observation with the
+average of its two neighbours. Its target remains intact. The model sees `t=1`
+on that crop so the clean section cannot leak through the flow state. This
+augmentation is never applied to validation or export.
+
+Every `rotation_every=4` optimizer steps, each rank also rotates the first
+crop's exact state 90° in XZ, YZ or XY, permuting the observed pitches but
+keeping time, noise and gaps paired. The inverse-rotated prediction is a
+no-gradient reference for the normal prediction. `rotation_weight=0.01` scales
+their mean absolute difference on valid fine cells. Set it to zero to disable
+the extra training pass. Validation measures rotation error separately.
+
 The flow starts at the interpolated observation (`t=1`). Its clean endpoint
-(`t=0`) averages back to the original measurements. Whole-cell ratios use
+(`t=0`) averages back to the valid measurements. Whole-cell ratios use
 repetition; fractional ratios use a correction computed from cell overlaps.
 Shared cells can require values outside `[0,1]` in this internal coordinate.
 It is not a fine-resolution label.
 
 Training and every reverse step bound predicted intensities to `[0,1]` before
-averaging or integration. The loss scores only fully covered measured cells.
+averaging or integration. The loss scores only fully covered, valid measured
+cells; validation also excludes SSIM windows touching a defect.
 A separate penalty discourages discontinuities in the correction across token boundaries.
 True 4 nm isotropic inputs can instead be degraded to any of the seven coarser
 acquisitions and supervised directly.
@@ -283,13 +321,13 @@ python -m voxeldit2.inference data/SNEMI3D/AC3_cc_inputs.h5 outputs/AC3_4nm.h5 \
 For files without pitch metadata, supply `--spacing Z Y X` in nm. Without
 `--checkpoint`, inference prefers `outputs/cpt/best.pt` and falls back to
 `outputs/cpt/last.pt`. For a nondefault validation sampler, pass the same
-count to `--steps`. Export corrects the final estimate using the original
+count to `--steps`. Export corrects the final estimate using only valid
 normalized HDF5 samples. The checkpoint selects the tile size. With H/16
 and AR, 480³ tiles advance 384 voxels; 240³ tiles advance 192. Where possible,
 write boundaries move within the overlap to avoid splitting native cells.
 The full output shape follows the source extent.
 The new uint8 `main` dataset records output and input spacing, normalization
-bounds, `diffusion_steps`, `measurement_consistency`,
+bounds, `diffusion_steps`, `measurement_consistency`, `section_masking`,
 [source registration](docs/DATASETS.md#reconstruction-coordinates) and completion.
 The final name appears only after the file closes;
 existing destinations are never replaced. Use a filesystem supporting hard

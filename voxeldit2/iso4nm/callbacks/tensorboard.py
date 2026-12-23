@@ -8,9 +8,12 @@ from PIL import Image, ImageDraw, ImageFont
 from ..transforms import FINE
 
 
-def log_training(writer, step, values, lr):
-    for tag, value in zip(("loss", "native_mae", "seam"), values, strict=True):
+def log_training(writer, step, values, lr, rotation_mae):
+    tags = ("loss", "native_mae", "seam", "section_dropout_fraction", "invalid_fraction")
+    for tag, value in zip(tags, values, strict=True):
         writer.add_scalar(f"train/{tag}", value, step)
+    if rotation_mae is not None:
+        writer.add_scalar("train/rotation_mae", rotation_mae, step)
     writer.add_scalar("train/lr", lr, step)
 
 
@@ -34,7 +37,9 @@ def _midplanes(batch, side, spacing=FINE):
 
 
 @torch.no_grad()
-def capture_panel(raw, spacing, observed, x1, pred, *, state=None, t=None, steps=None):
+def capture_panel(
+    raw, spacing, observed, x1, pred, *, state=None, t=None, steps=None, valid=None, dropped=-1
+):
     """Snapshot the tensors used for this forward pass as compact CPU image rows."""
     side = x1.size(-1)
 
@@ -42,6 +47,9 @@ def capture_panel(raw, spacing, observed, x1, pred, *, state=None, t=None, steps
         return " x ".join(f"{s:g}" for s in values) + " nm"
 
     source = "Noisy observation" if state is not None else "Degraded input"
+    if dropped >= 0:
+        axis = "ZYX"[spacing.index(max(spacing))]
+        source = f"Synthetic gap {axis}={dropped}"
     rows = [(source, f"x1  /  {pitch(observed)}", _midplanes(x1, side))]
     if state is not None:
         rows.append(("Model input", f"x(t)  /  t = {t[0].item():.3f}", _midplanes(state, side)))
@@ -50,6 +58,10 @@ def capture_panel(raw, spacing, observed, x1, pred, *, state=None, t=None, steps
         method = f"Corrected  /  {steps} Euler step{'s' if steps != 1 else ''}"
     rows.append(("Denoised output", method, _midplanes(pred, side)))
     rows.append(("Measured EM", f"Native  /  {pitch(spacing)}", _midplanes(raw, side, spacing)))
+    if valid is not None and not valid[0].all():
+        rows.append(
+            ("Valid targets", "Black = excluded", _midplanes(valid[:1].float(), side, spacing))
+        )
     return rows
 
 
@@ -84,7 +96,8 @@ def log_panel(writer, step, stage, name, rows, *, sample_step):
     )
     explanation = (
         "The model sees x(t), not x1 unless t = 1. The output is its single clean estimate "
-        "before the optimizer update. Axes reflect training augmentation."
+        "before the optimizer update. Axes reflect training augmentation. A synthetic gap "
+        "hides only the indicated input section (zero-based); its target is retained."
         if stage == "train"
         else "The model starts at x1. The denoised output is corrected once using only the "
         "degraded measurements. The measured EM is the scoring target, not a correction input."
@@ -94,7 +107,8 @@ def log_panel(writer, step, stage, name, rows, *, sample_step):
         f"**{title}** · sample step {sample_step:,} · epoch end {step:,}  \n"
         "Columns: XY (fixed Z), XZ (fixed Y), YZ (fixed X). Spacing is ZYX.\n\n"
         f"{legend}\n\n{explanation}\n\n"
-        "Measured EM is shown on the 4 nm grid for comparison, not a 4 nm label.",
+        "Measured EM is shown on the 4 nm grid for comparison, not a 4 nm label. "
+        "In Valid targets, black means a defect or a black measured voxel. Synthetic input gaps remain supervised.",
         step,
     )
 

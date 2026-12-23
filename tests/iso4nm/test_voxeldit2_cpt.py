@@ -47,6 +47,13 @@ from voxeldit2.train import check_inputs, load_config
         "val_diffusion_steps=0",
         "val_diffusion_steps=1.5",
         "val_diffusion_steps=true",
+        "rotation_every=0",
+        "rotation_every=true",
+        "rotation_weight=-0.1",
+        "rotation_weight=.inf",
+        "section_dropout=true",
+        "section_dropout=1.1",
+        "section_dropout=.nan",
         "lr=.nan",
         "lr=.inf",
         "workers=0.5",
@@ -87,7 +94,7 @@ def test_cancelling_outliers_cannot_hide_native_error():
         return outliers
 
     torch.testing.assert_close(measured(outliers, raw, spacing)[0], raw)
-    _, mae, _ = flow_loss(predictor, raw, spacing, spacing, 40, 4, 11)
+    _, mae, *_ = flow_loss(predictor, raw, spacing, spacing, 40, 4, 11)
     exported = reconstruct(predictor, torch.full_like(outliers, 0.75), spacing)
     projected, target = measured(exported, raw, spacing)
     torch.testing.assert_close(mae, (projected - target).abs().mean())
@@ -108,7 +115,7 @@ def test_training_path_reproduces_the_native_straight_line():
         )
         return raw.repeat_interleave(10, dim=2)
 
-    _, mae, _ = flow_loss(oracle, raw, spacing, observed, 40, 4, 11)
+    _, mae, *_ = flow_loss(oracle, raw, spacing, observed, 40, 4, 11)
     assert mae < 1e-6
 
 
@@ -223,7 +230,7 @@ def test_shared_transformer_fits_a_small_isotropic_pair(ar, side, expected, tiny
     losses = []
     for _ in range(12):
         optimizer.zero_grad()
-        loss, _, _ = flow_loss(model, raw, FINE, (8, 8, 8), side, 4, 21)
+        loss, *_ = flow_loss(model, raw, FINE, (8, 8, 8), side, 4, 21)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
         optimizer.step()
@@ -376,7 +383,7 @@ def test_train_panel_keeps_only_first_crop_slices_and_respects_native_pitch():
     assert torch.equal(panel[3][2][:, :4], (xy * 255).round().byte())
 
 
-def test_train_images_once_per_seen_dataset_at_epoch_end_without_extra_forwards(cfg, monkeypatch):
+def test_train_images_reuse_main_pass_and_rotation_only_probes_one_crop(cfg, monkeypatch):
     cfg.update(steps=5, eval_every=3, batch_size=4)
     get_item, forward = Crops.__getitem__, VoxelDiT2.forward
     calls = []
@@ -386,15 +393,17 @@ def test_train_images_once_per_seen_dataset_at_epoch_end_without_extra_forwards(
         return ("ABABB"[index] if self.training else name), *crop
 
     def count_forward(self, *args):
-        calls.append(self.training)
+        calls.append((self.training, torch.is_grad_enabled(), len(args[0])))
         return forward(self, *args)
 
     monkeypatch.setattr(Crops, "__getitem__", named_crop)
     monkeypatch.setattr(VoxelDiT2, "forward", count_forward)
     train(cfg, torch.device("cpu"), 0, 1, False)
-    assert calls.count(True) == 5
-    assert calls.count(False) == 2 * (1 + 8 * 2)  # sanity and two scheduled validations
+    assert calls.count((True, True, 4)) == 5
+    assert calls.count((True, False, 1)) == 1  # one probe, step 4
+    assert calls.count((False, False, 1)) == 3 * (1 + 8 * 2)
     events = EventAccumulator(cfg["output"]).Reload()
+    assert [e.step for e in events.Scalars("train/rotation_mae")] == [5]
     assert [e.step for e in events.Images("train/A/input_above_prediction")] == [3]
     assert [e.step for e in events.Images("train/B/input_above_prediction")] == [3, 5]
     assert [e.step for e in events.Images("val/EM/input_above_prediction")] == [3, 5]
@@ -459,17 +468,17 @@ def test_validation_runs_full_trajectory_for_both_inputs_and_logs_final_volume(
         times.append(t)
         return torch.full_like(state, t)
 
-    def project(pred, samples, pitch):
+    def project(pred, samples, pitch, *, valid):
         assert pred.eq(1 / steps).all()
-        corrected.append(match_measurements(pred, samples, pitch))
+        corrected.append(match_measurements(pred, samples, pitch, valid=valid))
         return corrected[-1]
 
     monkeypatch.setattr("voxeldit2.iso4nm.inference.predict.predict_clean", probe)
     monkeypatch.setattr(cpt, "match_measurements", project)
     monkeypatch.setattr(cpt, "log_validation", lambda *args: panels.append(args[-1]))
     train({**cfg, "val_diffusion_steps": steps}, torch.device("cpu"), 0, 1, False)
-    # One sanity view and eight fixed views, each with degraded and native inputs.
-    assert times == [i / steps for i in range(steps, 0, -1)] * 18
+    # One sanity and eight fixed views with degraded, native and rotated native inputs.
+    assert times == [i / steps for i in range(steps, 0, -1)] * 27
     assert len(corrected) == 18 and len(panels) == 1
     label, detail, output = panels[0][1]
     assert label == "Denoised output" and f"{steps} Euler steps" in detail
@@ -487,12 +496,12 @@ def test_validation_cannot_correct_with_hidden_detail_or_interpolated_means(cfg,
     def paired_crops(self, index):
         if self.training:
             return original(self, index)
-        return "EM", base + (index % 2) * detail, FINE, (4, 4, 8)
+        return "EM", base + (index % 2) * detail, FINE, (4, 4, 8), None
 
-    def compare(candidates, raw, spacing):
+    def compare(candidates, raw, spacing, valid):
         assert not torch.equal(candidates["trilinear"], base)
         torch.testing.assert_close(candidates["corrected"], base)
-        result = score(candidates, raw, spacing)
+        result = score(candidates, raw, spacing, valid)
         errors.append(result["corrected/mae"].item())
         return result
 
@@ -503,6 +512,7 @@ def test_validation_cannot_correct_with_hidden_detail_or_interpolated_means(cfg,
     assert errors == [0, 0.125] * 4
     events = EventAccumulator(cfg["output"]).Reload()
     assert events.Scalars("val/EM/native_input/corrected_mae")[0].value == 0
+    assert events.Scalars("val/EM/native_input/rotation_mae")[0].value == 0
     assert events.Scalars("val/mean_corrected_mae")[0].value == 0.0625
 
 
@@ -547,6 +557,28 @@ def test_resume_refuses_invalid_best_before_writing(cfg, tmp_path, fault):
     with pytest.raises(ValueError, match="validation"):
         train({**cfg, "steps": 2}, device, 0, 1, True)
     assert {p.name: p.read_bytes() for p in run.iterdir()} == before
+
+
+def test_resume_preserves_old_best_and_starts_masked_ranking(cfg, tmp_path):
+    device = torch.device("cpu")
+    train(cfg, device, 0, 1, False)
+    run = tmp_path / "run"
+    for name in ("last.pt", "best.pt"):
+        state = torch.load(run / name, weights_only=True)
+        for key in ("section_dropout", "rotation_every", "rotation_weight"):
+            del state["config"][key]
+        if name == "best.pt":
+            del state["masked_validation"]
+            state["mean_corrected_mae"] = 0.0  # impossible to beat under the old ranking
+        torch.save(state, run / name)
+    previous = (run / "best.pt").read_bytes()
+    train({**cfg, "steps": 2}, device, 0, 1, True)
+    assert (run / "best_unmasked.pt").read_bytes() == previous
+    best = torch.load(run / "best.pt", weights_only=True)
+    assert best["masked_validation"] and best["step"] == 2
+    assert torch.load(run / "last.pt", weights_only=True)["step"] == 2
+    with pytest.raises(ValueError, match="section_dropout"):
+        train({**cfg, "section_dropout": 0.0, "steps": 3}, device, 0, 1, True)
 
 
 @pytest.mark.parametrize("fault", ["weights", "moments", "metrics"])
@@ -728,10 +760,14 @@ def test_cpu_resume_rejects_conflicts_and_changed_inputs(cfg, tmp_path):
         "train/loss",
         "train/native_mae",
         "train/seam",
+        "train/invalid_fraction",
+        "train/section_dropout_fraction",
         "train/lr",
         "val/mean_corrected_mae",
+        "val/EM/invalid_fraction",
         "val/EM/native_input/mae",
         "val/EM/native_input/corrected_mae",
+        "val/EM/native_input/rotation_mae",
     } | {
         f"val/EM/{method}/{metric}"
         for method in ("trilinear", "backprojection", "model", "corrected")

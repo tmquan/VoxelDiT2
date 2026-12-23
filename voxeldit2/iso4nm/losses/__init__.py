@@ -1,3 +1,3 @@
-from .field import flow_loss, seam_loss
+from .field import flow_loss, rotated_prediction, seam_loss
 
-__all__ = ["flow_loss", "seam_loss"]
+__all__ = ["flow_loss", "rotated_prediction", "seam_loss"]

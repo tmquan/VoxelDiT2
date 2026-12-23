@@ -65,6 +65,9 @@ workers: 16
 steps: 100000
 lr: 0.00005
 warmup: 1000
+section_dropout: 0.1  # probability per crop of hiding one intact interior input section
+rotation_every: 4  # check one crop per rank every N optimizer steps
+rotation_weight: 0.01  # L1 on inverse-rotated estimates; 0 disables the training probe
 log_every: 10
 eval_every: 500
 num_sanity_val_steps: 2  # validation groups checked before the first optimizer step

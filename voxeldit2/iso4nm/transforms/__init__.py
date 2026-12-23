@@ -1,11 +1,22 @@
-from .degrade import coarse_observation, degraded_spacing, observation
+from .degrade import (
+    coarse_observation,
+    degraded_spacing,
+    drop_sections,
+    fill_sections,
+    observation,
+    observed_samples,
+)
 from .fine_grid import (
     FINE,
     clean_lift,
+    grid_validity,
     match_measurements,
     measured,
+    measurement_error,
     native_shape,
     resample,
+    target_validity,
+    valid_mean,
     validate_grid,
 )
 
@@ -14,10 +25,17 @@ __all__ = [
     "clean_lift",
     "coarse_observation",
     "degraded_spacing",
+    "drop_sections",
+    "fill_sections",
+    "grid_validity",
     "match_measurements",
     "measured",
+    "measurement_error",
     "native_shape",
     "observation",
+    "observed_samples",
     "resample",
+    "target_validity",
+    "valid_mean",
     "validate_grid",
 ]

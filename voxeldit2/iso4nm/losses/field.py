@@ -1,38 +1,99 @@
 """Degraded at t=1, clean at t=0. Only measured voxels supply intensity targets."""
 
 import torch
-import torch.nn.functional as F
 from einops import rearrange
 
 from ..models import predict_clean
-from ..transforms import clean_lift, measured, observation
+from ..transforms import (
+    FINE,
+    clean_lift,
+    drop_sections,
+    fill_sections,
+    grid_validity,
+    measured,
+    observed_samples,
+    resample,
+    target_validity,
+    valid_mean,
+)
 
 
-def seam_loss(correction, patch):
+def seam_loss(correction, patch, valid=None):
     """Penalize jumps introduced at patch faces, not edges already in the input."""
     if correction.size(-1) <= patch:
         return correction.new_zeros(())
     jumps = []
     for axis in (-3, -2, -1):
         lines = correction.movedim(axis, -1)
-        jumps.append(
-            (lines[..., patch::patch] - lines[..., patch - 1 : -1 : patch]).square().mean()
-        )
+        left, right = slice(patch - 1, -1, patch), slice(patch, None, patch)
+        jump = (lines[..., right] - lines[..., left]).square()
+        if valid is None:
+            jumps.append(jump.mean())
+        else:
+            mask = valid.movedim(axis, -1)
+            both = mask[..., right] & mask[..., left]
+            jumps.append((jump * both).sum() / both.sum().clamp_min(1))
     return torch.stack(jumps).mean()
 
 
-def flow_loss(model, raw, spacing, observed, side, patch, seed, *, on_prediction=None):
+@torch.no_grad()
+def rotated_prediction(predict, state, spacing, plane):
+    """Quarter-turn the exact same state and pitches, then undo the output rotation."""
+    i, j = ((0, 2), (0, 1), (1, 2))[plane % 3]
+    axes = (i - 3, j - 3)
+    pitch = list(spacing)
+    pitch[i], pitch[j] = pitch[j], pitch[i]
+    rotated = predict(torch.rot90(state, 1, axes), tuple(pitch))
+    return torch.rot90(rotated, -1, axes)
+
+
+def flow_loss(
+    model,
+    raw,
+    spacing,
+    observed,
+    side,
+    patch,
+    seed,
+    *,
+    valid=None,
+    section_dropout=0.0,
+    rotation_weight=0.0,
+    rotation_plane=0,
+    on_prediction=None,
+):
     rng = torch.Generator(device=raw.device).manual_seed(seed)
-    x1 = observation(raw, spacing, observed, side, rng)
-    # This lift defines the path, never a fabricated high-resolution label.
-    x0 = clean_lift(raw, spacing, side)
+    axis = spacing.index(max(spacing))
+    samples, sample_mask = observed_samples(raw, spacing, observed, side, valid, rng)
     t = torch.rand(len(raw), device=raw.device, generator=rng).mul_(1.25).clamp_max_(1)
+    samples, dropped = drop_sections(samples, sample_mask, axis, section_dropout, rng)
+    x1 = resample(samples, observed, FINE, (side,) * 3)
+    # This lift defines the path, never a fabricated high-resolution label.
+    x0 = clean_lift(fill_sections(raw, valid, axis), spacing, side)
+    # A synthetic gap must not see its clean section through the straight-line path.
+    t.masked_fill_(dropped >= 0, 1)
     state = torch.lerp(x0, x1, rearrange(t, "batch -> batch 1 1 1 1"))
+    if rotation_weight:
+        # One stop-gradient reference before the main pass avoids a second 480³ graph.
+        reference = rotated_prediction(
+            lambda x, pitch: predict_clean(model, x, t[:1], pitch),
+            state[:1],
+            observed,
+            rotation_plane,
+        )
     pred = predict_clean(model, state, t, observed)
     if on_prediction is not None:
-        on_prediction(x1, state, pred.detach(), t)
+        on_prediction(x1, state, pred.detach(), t, dropped)
+    # Only the original EM decides supervision. Never mask a synthetic gap in x1.
+    supervised = target_validity(raw, valid)
     projected, target = measured(pred, raw, spacing)
-    mse = F.mse_loss(projected, target)
-    mae = F.l1_loss(projected, target)
-    seam = seam_loss(pred - state, patch)
-    return mse + 0.1 * mae + 0.05 * seam, mae.detach(), seam.detach()
+    error = projected - target
+    mse = valid_mean(error.square(), supervised)
+    mae = valid_mean(error.abs(), supervised)
+    fine_mask = grid_validity(supervised, spacing, FINE, pred.shape[-3:])
+    seam = seam_loss(pred - state, patch, fine_mask)
+    rotation = pred.new_zeros(())
+    if rotation_weight:
+        rotation = valid_mean((pred[:1] - reference).abs(), fine_mask[:1])
+    loss = mse + 0.1 * mae + 0.05 * seam + rotation_weight * rotation
+    return loss, mae.detach(), seam.detach(), rotation.detach(), (dropped >= 0).float().mean()

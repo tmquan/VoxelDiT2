@@ -112,7 +112,39 @@ def measured(pred, raw, spacing):
     return resample(pred, FINE, spacing, (d, h, w)), raw[..., :d, :h, :w]
 
 
-def match_measurements(pred, samples, spacing, offset=(0, 0, 0)):
+def grid_validity(valid, src, dst, shape):
+    """A sample is trustworthy only if every contributor is trustworthy."""
+    if valid is None:
+        return None
+    return resample((~valid).float(), src, dst, shape) == 0
+
+
+def target_validity(raw, valid):
+    """Exclude black native targets even when the section detector missed a narrow gap."""
+    keep = raw > 0
+    return keep if valid is None else keep & valid
+
+
+def valid_mean(values, valid):
+    if valid is None:
+        return values.mean()
+    # The native input can include a partial last cell that measured() excluded.
+    d, h, w = values.shape[-3:]
+    mask = valid[..., :d, :h, :w]
+    return (values * mask).sum() / mask.sum().clamp_min(1)
+
+
+def measurement_error(pred, samples, spacing, valid=None, offset=(0, 0, 0)):
+    projected = resample(pred, FINE, spacing, samples.shape[-3:], offset)
+    error = samples - projected
+    if valid is None:
+        return error
+    if valid.shape != samples.shape or valid.dtype != torch.bool:
+        raise ValueError("Validity must be a boolean mask matching the measurements")
+    return error.masked_fill(~valid, 0)
+
+
+def match_measurements(pred, samples, spacing, offset=(0, 0, 0), *, valid=None):
     """Correct only the observed cell averages, then bound the displayed intensities.
 
     ``offset`` is the first measured cell edge relative to the fine region, in nm.
@@ -131,6 +163,6 @@ def match_measurements(pred, samples, spacing, offset=(0, 0, 0)):
             and stop - pitch < side * fine
         ):
             raise ValueError("Measurements must span the fine region without extra cells")
-    projected = resample(pred, FINE, spacing, samples.shape[-3:], offset)
-    correction = _lift(samples - projected, spacing, pred.shape[-3:], offset)
+    error = measurement_error(pred, samples, spacing, valid, offset)
+    correction = _lift(error, spacing, pred.shape[-3:], offset)
     return (pred + correction).clamp(0, 1)

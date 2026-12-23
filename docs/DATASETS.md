@@ -29,12 +29,34 @@ contents. Moving the whole collection to another `data_root` is supported.
 
 `--check` probes every training file and the exact fixed validation crops.
 A crop needs more than 70% nonzero voxels and a raw standard deviation above
-2. The sampler tries up to 16 locations per crop, honoring excluded sections.
-Center-sample clipping counts are reported separately from this tissue check.
+2. Center-sample clipping counts are reported separately from this tissue check.
 
 The [source inventory](DATASETS.csv) includes additional images and annotation
 metadata in **XYZ** order. Its source splits are not the CPT split. The notes
 below document tissue overlap and optional labels, not extra training inputs.
+
+## Section defects
+
+CPT and export inspect the original uint8 Z sections before clipping. A pixel
+at or below the normalization floor is a candidate. With a zero floor,
+an abrupt drop below one third of a neighbouring section's intensity is also
+a candidate. A 5 × 5 XY neighbourhood containing at least 80% candidates
+identifies a coherent defect for crop rejection, input filling and correction.
+This is a heuristic for dark dropouts, not a detector for all acquisition artifacts.
+
+The supervision mask is stricter: even a single black voxel in the original
+normalized target is excluded from reconstruction loss and scoring. This
+includes legitimate tissue clipped to black, so check the normalization bounds
+and TensorBoard validity rows when adding a new source. Synthetic input gaps
+do not change this mask.
+
+Training retries a crop if more than 25% of any section or more than 5% of
+the crop is invalid. It tries up to 64 locations in the same source, always
+honoring the holdout. Validation keeps the original fixed views and 16-attempt
+tissue filter. Defects are excluded from supervision and scoring, not replaced
+with artificial targets. Model inputs use the mean of the available adjacent
+sections at a missing location, or neutral intensity 0.5 if neither is valid.
+The HDF5 files and normalization sidecars are never modified.
 
 ## Reconstruction coordinates
 

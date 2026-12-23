@@ -15,9 +15,9 @@ import torch
 from einops import rearrange
 from tqdm import tqdm
 
-from ..datasets import intensity_range, raw_spacing
+from ..datasets import intensity_range, raw_spacing, section_validity
 from ..models import predict_clean, validate_crop
-from ..transforms import FINE, match_measurements, resample
+from ..transforms import FINE, fill_sections, match_measurements, resample
 
 
 @torch.no_grad()
@@ -168,19 +168,25 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
             result.attrs["normalization_bounds"] = (lo, hi)
             result.attrs["diffusion_steps"] = steps
             result.attrs["measurement_consistency"] = True
+            result.attrs["section_masking"] = True
             axes = [
                 list(_tile_axis(n, m, s, h, side, stride, halo))
                 for n, m, s, h in zip(shape, raw.shape, spacing, FINE, strict=True)
             ]
             for region in tqdm(product(*axes), total=math.prod(map(len, axes)), unit="tile"):
                 src, offset, keep, samples, origin, dst = zip(*region, strict=True)
-                data = torch.as_tensor(raw[src], device=device, dtype=torch.float32)
+                pixels = raw[src]
+                valid = section_validity(pixels, lo)
+                if valid is not None:
+                    valid = torch.as_tensor(valid, device=device)
+                data = torch.as_tensor(pixels, device=device, dtype=torch.float32)
                 data = ((data - lo) / (hi - lo)).clamp(0, 1)
-                x1 = resample(data, spacing, FINE, (side,) * 3, offset)
+                x1 = resample(fill_sections(data, valid), spacing, FINE, (side,) * 3, offset)
                 tile = rearrange(x1, "z y x -> 1 1 z y x")
                 prediction = reconstruct(model, tile, spacing, steps)
                 core = rearrange(prediction, "1 1 z y x -> z y x")[keep]
-                core = match_measurements(core, data[samples], spacing, origin)
+                core_mask = valid[samples] if valid is not None else None
+                core = match_measurements(core, data[samples], spacing, origin, valid=core_mask)
                 if not torch.isfinite(core).all():
                     raise FloatingPointError(f"Non-finite prediction at {dst}")
                 result[dst] = (core * (hi - lo) + lo).round().byte().cpu().numpy()

@@ -26,6 +26,9 @@ def load_config(path, overrides):
     config = OmegaConf.load(path)
     config.setdefault("num_sanity_val_steps", 2)
     config.setdefault("val_diffusion_steps", 1)
+    config.setdefault("rotation_every", 4)
+    config.setdefault("rotation_weight", 0.01)
+    config.setdefault("section_dropout", 0.1)
     OmegaConf.set_struct(config, True)
     cli = OmegaConf.from_dotlist(overrides)
     cfg = OmegaConf.to_container(OmegaConf.merge(config, cli), resolve=True)
@@ -40,6 +43,7 @@ def load_config(path, overrides):
         "eval_every",
         "num_sanity_val_steps",
         "val_diffusion_steps",
+        "rotation_every",
         "save_every",
         "workers",
         "warmup",
@@ -50,6 +54,11 @@ def load_config(path, overrides):
             raise ValueError(f"{key} must be an integer >= {minimum}")
     if type(cfg["lr"]) not in (float, int) or not math.isfinite(cfg["lr"]) or cfg["lr"] <= 0:
         raise ValueError("lr must be a finite positive number")
+    for key in ("section_dropout", "rotation_weight"):
+        if type(cfg[key]) not in (float, int) or not math.isfinite(cfg[key]) or cfg[key] < 0:
+            raise ValueError(f"{key} must be a finite nonnegative number")
+    if cfg["section_dropout"] > 1:
+        raise ValueError("section_dropout must be a probability in [0, 1]")
     for key in ("data_root", "output", "init"):
         if key == "init" and cfg[key] is None:
             continue
@@ -76,7 +85,7 @@ def check_inputs(cfg):
     else:
         print(f"Local initializer: {load_pixeldit2(model, cfg['init'])}")
     for training in (True, False):
-        data = Crops(cfg, training)
+        data = Crops(cfg, training, with_mask=True)
         print(f"{'Training' if training else 'Validation'}: {len(data.manifest)} volumes")
         data.check_crops()
         for name, entry in data.manifest.items():

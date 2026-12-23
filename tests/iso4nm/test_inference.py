@@ -193,6 +193,26 @@ def test_small_single_volume_needs_no_overlap(tmp_path, tiny_grids):
     assert not (tmp_path / "reject.h5").exists()
 
 
+def test_tiled_export_fills_dark_sections_and_does_not_project_them_back(tmp_path, tiny_grids):
+    src, dst = tmp_path / "raw.h5", tmp_path / "out.h5"
+    data = np.full((15, 8, 8), 124, np.uint8)
+    data[6] = 30  # first section at a tile write boundary
+    with h5py.File(src, "w") as f:
+        f["main"] = data
+    (tmp_path / "raw.h5.norm.json").write_text('{"min": 74, "max": 174}')
+    model = VoxelDiT2(4, 32, 1, 4)
+    with torch.no_grad():
+        model.out.bias.fill_(0.2)  # +0.1 normalized intensity before consistency
+    predict_volume(model, src, dst, 16, (8, 4, 4))
+    with h5py.File(dst, "r") as f:
+        assert f["main"].attrs["section_masking"]
+        expected = np.full((30, 8, 8), 124, np.uint8)
+        expected[12:14] = 134  # only the unknown section retains the model correction
+        np.testing.assert_array_equal(f["main"][:], expected)
+    with h5py.File(src, "r") as f:
+        np.testing.assert_array_equal(f["main"][:], data)
+
+
 def test_nonzero_patch_bias_keeps_phase_between_tiles(tmp_path, tiny_grids):
     model = VoxelDiT2(4, 32, 1, 4, ar=True)
     with torch.no_grad():

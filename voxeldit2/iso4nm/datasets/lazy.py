@@ -11,6 +11,7 @@ from einops import rearrange
 from torch.utils.data import Dataset
 
 from ..transforms import degraded_spacing, native_shape, validate_grid
+from .sections import section_validity, severely_damaged
 
 _FLIP_AXES = tuple(axes for n in range(4) for axes in combinations(range(3), n))
 
@@ -60,17 +61,25 @@ def _crop_limits(raw, shape, exclude_z):
     return starts, before, after, skip
 
 
-def _crop(raw, shape, rng, exclude_z):
+def _crop(raw, shape, rng, exclude_z, *, low=None, training=False):
     starts, before, after, skip = _crop_limits(raw, shape, exclude_z)
-    for _ in range(16):
+    # Some sources have large damaged areas. Keep retrying within the selected split.
+    for _ in range(64 if training and low is not None else 16):
         z = rng.integers(before + after)
         if z >= before:
             z += skip
         origin = (z, *rng.integers(starts[1:]))
         patch = raw[tuple(slice(i, i + n) for i, n in zip(origin, shape, strict=True))]
-        if np.count_nonzero(patch) > 0.7 * patch.size and patch.std() > 2:
+        if np.count_nonzero(patch) <= 0.7 * patch.size or patch.std() <= 2:
+            continue
+        if low is None:
             return patch
-    raise ValueError(f"No nonblank tissue found in {raw.file.filename}")
+        valid = section_validity(patch, low)
+        if training and severely_damaged(valid):
+            continue
+        if valid is None or valid.any():
+            return patch, valid
+    raise ValueError(f"No usable nonblank tissue found in {raw.file.filename}")
 
 
 def _orient_crops(crops, spacing, observed, rng):
@@ -85,16 +94,29 @@ def _orient_crops(crops, spacing, observed, rng):
     if planes:
         turns.append(planes[rng.integers(len(planes))])
     variants = list(product(turns, _FLIP_AXES))
+
+    def orient(volume, plane, flips):
+        view = volume.transpose(order)
+        if plane is not None:
+            view = np.rot90(view, axes=plane)
+        return np.flip(view, axis=flips)
+
     views = []
     for i, crop in enumerate(crops):
         slot = i % len(variants)
         if slot == 0:
             rng.shuffle(variants)
         plane, flips = variants[slot]
-        view = crop.transpose(order)
-        if plane is not None:
-            view = np.rot90(view, axes=plane)
-        views.append(np.flip(view, axis=flips))
+        if isinstance(crop, tuple):
+            image, valid = crop
+            views.append(
+                (
+                    orient(image, plane, flips),
+                    None if valid is None else orient(valid, plane, flips),
+                )
+            )
+        else:
+            views.append(orient(crop, plane, flips))
     return views, spacing, observed
 
 
@@ -111,9 +133,13 @@ def _files(root, patterns):
 class Crops(Dataset):
     """Index by global batch number so worker count and restart do not change the crops."""
 
-    def __init__(self, cfg, training):
+    # Old trainer processes can still spawn workers with the four-field dataset.
+    with_mask = False
+
+    def __init__(self, cfg, training, *, with_mask=False):
         validate_grid(cfg["crop"])
         self.training = training
+        self.with_mask = with_mask
         self.batch = cfg["batch_size"] if training else 1
         self.side = cfg["crop"]
         self.seed = cfg["seed"]
@@ -172,9 +198,13 @@ class Crops(Dataset):
         entry = self.manifest[str(path.relative_to(self.root))]
         size = native_shape(self.side, entry["spacing"])
         exclude_z = spec.get("exclude_z") if self.training else None
+        low = entry["bounds"][0] if self.with_mask else None
         with h5py.File(path, "r") as f:
             raw = f["main"]
-            samples = [_crop(raw, size, rng, exclude_z) for _ in range(count)]
+            samples = [
+                _crop(raw, size, rng, exclude_z, low=low, training=self.training)
+                for _ in range(count)
+            ]
         return samples, entry
 
     def check_crops(self):
@@ -199,6 +229,16 @@ class Crops(Dataset):
         observed = degraded_spacing(spacing, rng, self.training)
         if self.training:
             samples, spacing, observed = _orient_crops(samples, spacing, observed, rng)
+        valid = None
+        if self.with_mask:
+            samples, masks = zip(*samples, strict=True)
+            if any(m is not None for m in masks):
+                masks = [
+                    np.ones_like(x, dtype=bool) if m is None else m
+                    for x, m in zip(samples, masks, strict=True)
+                ]
+                valid = rearrange(torch.from_numpy(np.stack(masks)), "b z y x -> b 1 z y x")
         lo, hi = entry["bounds"]
         x = torch.from_numpy(np.stack(samples)).float().sub_(lo).div_(hi - lo).clamp_(0, 1)
-        return name, rearrange(x, "batch z y x -> batch 1 z y x"), spacing, observed
+        batch = name, rearrange(x, "batch z y x -> batch 1 z y x"), spacing, observed
+        return (*batch, valid) if self.with_mask else batch

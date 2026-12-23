@@ -22,15 +22,19 @@ from torch.utils.data import DataLoader
 from ..callbacks import capture_panel, log_panel, log_training, log_validation
 from ..datasets import Crops
 from ..inference import reconstruct
-from ..losses import flow_loss
+from ..losses import flow_loss, rotated_prediction
 from ..metrics import VALIDATION_KEYS, backprojection, reconstruction_metrics
 from ..models import VoxelDiT2, load_pixeldit2
 from ..transforms import (
     FINE,
-    coarse_observation,
+    fill_sections,
+    grid_validity,
     match_measurements,
     measured,
+    observed_samples,
     resample,
+    target_validity,
+    valid_mean,
 )
 
 
@@ -162,7 +166,8 @@ class VoxelDiT2CPTModule(pl.LightningModule):
     def __init__(self, cfg, rank, world, last, resume):
         super().__init__()
         self.automatic_optimization = False
-        self.train_set, self.val_set = Crops(cfg, True), Crops(cfg, False)
+        self.train_set = Crops(cfg, True, with_mask=True)
+        self.val_set = Crops(cfg, False, with_mask=True)
         self.manifest = {
             "train": list(self.train_set.manifest.items()),
             "val": list(self.val_set.manifest.items()),
@@ -170,6 +175,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         self.last = last
         self.best = last.with_name("best.pt")
         self.best_mae = math.inf
+        self.unmasked_best = False
         self.validation_maes = []
         self.writer = None
         self.train_panels = {}
@@ -184,6 +190,9 @@ class VoxelDiT2CPTModule(pl.LightningModule):
                 raise ValueError("Missing or changed input manifest; cannot safely resume this run")
             for key in ("model", "crop", "batch_size", "seed", "datasets", "lr", "warmup"):
                 if cfg[key] != state["config"][key]:
+                    raise ValueError(f"Resume config changed: {key}")
+            for key in ("rotation_weight", "rotation_every", "section_dropout"):
+                if key in state["config"] and cfg[key] != state["config"][key]:
                     raise ValueError(f"Resume config changed: {key}")
             # Checkpoints from before the sampler was configurable always used one step.
             saved_steps = state["config"].get("val_diffusion_steps", 1)
@@ -212,6 +221,10 @@ class VoxelDiT2CPTModule(pl.LightningModule):
                 self.best_mae = best["mean_corrected_mae"]
                 if not math.isfinite(self.best_mae) or self.best_mae < 0:
                     raise ValueError(f"Invalid validation MAE in {self.best}")
+                if not best.get("masked_validation", False):
+                    # The old score included damaged sections, so it cannot rank new weights.
+                    self.unmasked_best = True
+                    self.best_mae = math.inf
         self.cfg = cfg
         self.model = VoxelDiT2(**cfg["model"])
         if resume:
@@ -264,27 +277,50 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             purge = self.start + 1 if (out / "config.yaml").exists() else None
             OmegaConf.save(self.cfg, out / "config.yaml")
             self.writer = SummaryWriter(str(out), purge_step=purge)
+            if self.unmasked_best:
+                self.report(
+                    "Switching to masked validation. The old best will be preserved as best_unmasked.pt."
+                )
+                self.writer.add_text(
+                    "val/protocol",
+                    "Exclude defective sections from this step onward.",
+                    self.start + 1,
+                )
             self.report(
                 f"VoxelDiT2 CPT | {sum(p.numel() for p in self.parameters()):,} parameters | "
                 f"{self.cfg['crop']}³ | {self.trainer.world_size} ranks × "
                 f"{self.cfg['batch_size']} crops | {out}"
             )
         self.last_log, self.clock = self.start, time.monotonic()
-        self.stats = torch.zeros(3, device=self.device)
+        self.stats = torch.zeros(6, device=self.device)
+        self.rotation_probes = 0
 
     def training_step(self, batch, batch_idx):
-        name, raw, spacing, observed = batch
+        name, raw, spacing, observed, valid = batch
         cfg, step = self.cfg, self.step + 1
+        supervised = target_validity(raw, valid)
 
-        def capture(x1, state, pred, t):
-            panel = capture_panel(raw, spacing, observed, x1, pred, state=state, t=t)
+        def capture(x1, state, pred, t, dropped):
+            panel = capture_panel(
+                raw,
+                spacing,
+                observed,
+                x1,
+                pred,
+                state=state,
+                t=t,
+                valid=supervised,
+                dropped=dropped[0].item(),
+            )
             self.train_panels[name] = step, panel
 
         lr = _learning_rate(step, cfg["lr"], cfg["warmup"], self.schedule_steps)
         optimizer = self.optimizers()
         optimizer.param_groups[0]["lr"] = lr
         optimizer.zero_grad(set_to_none=True)
-        loss, mae, seam = flow_loss(
+        probe, remainder = divmod(step, cfg["rotation_every"])
+        weight = cfg["rotation_weight"] if remainder == 0 else 0
+        loss, mae, seam, rotation, dropped = flow_loss(
             self.model,
             raw,
             spacing,
@@ -292,6 +328,10 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             cfg["crop"],
             self.model.patch,
             cfg["seed"] + (step - 1) * self.trainer.world_size + self.global_rank,
+            valid=valid,
+            section_dropout=cfg["section_dropout"],
+            rotation_weight=weight,
+            rotation_plane=probe - 1,
             on_prediction=capture if self.writer and name not in self.train_panels else None,
         )
         _require_finite((loss,), self.device, f"loss at step {step}")
@@ -306,17 +346,24 @@ class VoxelDiT2CPTModule(pl.LightningModule):
                 rank_zero_only=True,
                 batch_size=len(raw),
             )
-        self.stats += torch.stack((loss.detach(), mae, seam))
+        self.stats += torch.stack(
+            (loss.detach(), mae, seam, dropped, (~supervised).float().mean(), rotation)
+        )
+        self.rotation_probes += int(weight > 0)
         if step == cfg["steps"] or step == self.start + 1 or step % cfg["log_every"] == 0:
-            values = average(self.stats / (step - self.last_log)).tolist()
-            elapsed = (time.monotonic() - self.clock) / (step - self.last_log)
+            count = step - self.last_log
+            values = average(self.stats / count).tolist()
+            rotation_sum = values.pop() * count
+            rotation_mae = rotation_sum / self.rotation_probes if self.rotation_probes else None
+            elapsed = (time.monotonic() - self.clock) / count
             if self.writer:
-                log_training(self.writer, step, values, lr)
+                log_training(self.writer, step, values, lr, rotation_mae)
                 self.report(
                     f"step={step}/{cfg['steps']} loss={values[0]:.6f} native_mae={values[1]:.5f}"
                     f" lr={lr:.3g} {elapsed:.2f}s/step"
                 )
             self.stats.zero_()
+            self.rotation_probes = 0
             self.last_log, self.clock = step, time.monotonic()
 
     def validation_step(self, batch, batch_idx):
@@ -334,33 +381,50 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             self.report(f"step={step} validation: {sampler}")
         scores = torch.zeros(len(indices), len(VALIDATION_KEYS), device=self.device)
         for view in range(self.global_rank, len(indices), self.trainer.world_size):
-            _, raw, spacing, observed = dataset[indices[view]]
+            _, raw, spacing, observed, valid = dataset[indices[view]]
             raw = raw.to(self.device)
+            if valid is not None:
+                valid = valid.to(self.device)
             # Only the degraded samples are available to either reconstruction method.
-            samples = coarse_observation(raw, spacing, observed, dataset.side)
+            samples, sample_mask = observed_samples(raw, spacing, observed, dataset.side, valid)
             x1 = resample(samples, observed, FINE, (dataset.side,) * 3)
             pred = reconstruct(self.model, x1, observed, steps=diffusion_steps)
-            corrected = match_measurements(pred, samples, observed)
+            corrected = match_measurements(pred, samples, observed, valid=sample_mask)
             metrics = reconstruction_metrics(
                 {
                     "trilinear": x1,
-                    "backprojection": backprojection(x1, samples, observed),
+                    "backprojection": backprojection(x1, samples, observed, sample_mask),
                     "model": pred,
                     "corrected": corrected,
                 },
                 raw,
                 spacing,
+                valid,
             )
             # Also exercise export conditions: no synthetic degradation or forward noise.
-            native_input = resample(raw, spacing, FINE, (dataset.side,) * 3)
+            native_input = resample(fill_sections(raw, valid), spacing, FINE, (dataset.side,) * 3)
             native = reconstruct(self.model, native_input, spacing, steps=diffusion_steps)
+            supervised = target_validity(raw, valid)
             y, target = measured(native, raw, spacing)
-            metrics["native_input/mae"] = (y - target).abs().mean()
-            y, target = measured(match_measurements(native, raw, spacing), raw, spacing)
-            metrics["native_input/corrected_mae"] = (y - target).abs().mean()
+            metrics["native_input/mae"] = valid_mean((y - target).abs(), supervised)
+            y, target = measured(
+                match_measurements(native, raw, spacing, valid=valid), raw, spacing
+            )
+            metrics["native_input/corrected_mae"] = valid_mean((y - target).abs(), supervised)
+            rotated = rotated_prediction(
+                lambda x, pitch: reconstruct(self.model, x, pitch, steps=diffusion_steps),
+                native_input,
+                spacing,
+                view,
+            )
+            fine_mask = grid_validity(supervised, spacing, FINE, native.shape[-3:])
+            metrics["native_input/rotation_mae"] = valid_mean((native - rotated).abs(), fine_mask)
+            metrics["invalid_fraction"] = (~supervised).float().mean()
             scores[view] = torch.stack([metrics[key] for key in VALIDATION_KEYS])
             if view == 0 and self.writer:
-                panel = capture_panel(raw, spacing, observed, x1, corrected, steps=diffusion_steps)
+                panel = capture_panel(
+                    raw, spacing, observed, x1, corrected, steps=diffusion_steps, valid=supervised
+                )
         if dist.is_initialized():
             dist.all_reduce(scores)
         if not torch.isfinite(scores).all():
@@ -431,7 +495,15 @@ class VoxelDiT2CPTModule(pl.LightningModule):
                 self.writer.add_scalar("val/mean_corrected_mae", mae, step)
                 self.report(f"step={step} mean_corrected_mae={mae:.6f}")
                 if mae < self.best_mae:
-                    _save_checkpoint(self.best, {**snapshot, "mean_corrected_mae": mae})
+                    if self.unmasked_best:
+                        archive = self.best.with_name("best_unmasked.pt")
+                        if not archive.exists() or not archive.samefile(self.best):
+                            os.link(self.best, archive)
+                        self.unmasked_best = False
+                    _save_checkpoint(
+                        self.best,
+                        {**snapshot, "mean_corrected_mae": mae, "masked_validation": True},
+                    )
                     self.best_mae = mae
                     self.report(f"New best: {self.best} at step {step}")
             self.writer.flush()
