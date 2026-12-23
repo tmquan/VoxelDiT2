@@ -67,6 +67,9 @@ checks weight shapes, volume headers, file identity across splits and
 normalization. It uses the training crop filter on each source and reads
 the same 24 validation crops as the default run. It reports visible CUDA
 devices without starting a GPU step or writing a checkpoint.
+Training also runs a [Lightning sanity check](README.md#automatic-sanity-check)
+before the first optimizer update, including on resume.
+
 For a short end-to-end check, use a fresh output directory and one diffusion
 step per validation volume instead of the [full CPT default of 35](README.md):
 

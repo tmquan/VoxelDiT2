@@ -12,7 +12,7 @@ from pytorch_lightning.callbacks import RichProgressBar
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from voxeldit2 import VoxelDiT2
-from voxeldit2.iso4nm.callbacks import log_validation
+from voxeldit2.iso4nm.callbacks import capture_panel, log_validation
 from voxeldit2.iso4nm.datasets import Crops
 from voxeldit2.iso4nm.inference import reconstruct
 from voxeldit2.iso4nm.losses import flow_loss
@@ -35,6 +35,9 @@ from voxeldit2.train import check_inputs, load_config
         "init=false",
         "init=''",
         "steps=true",
+        "num_sanity_val_steps=-1",
+        "num_sanity_val_steps=1.5",
+        "num_sanity_val_steps=true",
         "val_diffusion_steps=0",
         "val_diffusion_steps=1.5",
         "val_diffusion_steps=true",
@@ -172,13 +175,15 @@ def test_patch_tokens_and_voxels_both_follow_zyx_order(tiny_grids):
     torch.testing.assert_close(result, 2 * volume)
 
 
+@pytest.mark.parametrize("batch_size", [2, 4])
 @pytest.mark.parametrize(
     "overrides,side,token_counts",
     [([], 480, [8**3, 15**3, 30**3]), (["crop=240"], 240, [4**3, 8**3, 15**3])],
 )
-def test_isotropic_grids_and_patch_counts(overrides, side, token_counts):
-    cfg = load_config("configs/iso4nm_cpt.yaml", overrides)
-    assert cfg["crop"] == side and cfg["batch_size"] == 2
+def test_isotropic_grids_and_patch_counts(overrides, side, token_counts, batch_size):
+    cfg = load_config("configs/iso4nm_cpt.yaml", [*overrides, f"batch_size={batch_size}"])
+    assert cfg["crop"] == side and cfg["batch_size"] == batch_size
+    assert cfg["num_sanity_val_steps"] == 2
     assert cfg["eval_every"] == 500 and cfg["val_diffusion_steps"] == 35
     for spacing, shape in (
         ((30, 6, 6), (side * 2 // 15, side * 2 // 3, side * 2 // 3)),
@@ -192,7 +197,7 @@ def test_isotropic_grids_and_patch_counts(overrides, side, token_counts):
         lengths = []
         model.embed.register_forward_hook(lambda _, args, out: lengths.append(out.size(1)))
         x = torch.empty(cfg["batch_size"], 1, *([cfg["crop"]] * 3))
-        assert model(x, 1.0, (30, 6, 6)).shape == (2, 1, side, side, side)
+        assert model(x, 1.0, (30, 6, 6)).shape == x.shape
         assert lengths == token_counts
 
 
@@ -272,18 +277,119 @@ def test_preflight_and_validation_use_identical_fixed_views(cfg, monkeypatch):
     assert visited == list(range(8))
     visited.clear()
     train(cfg, torch.device("cpu"), 0, 1, False)
-    assert visited == list(range(8))
+    assert visited == [0, *range(8)]  # one sanity view, then all fixed validation views
+
+
+def test_sanity_checks_two_groups_before_training_and_resume(cfg, tmp_path, monkeypatch):
+    for name in ("EM2", "EM3"):
+        (tmp_path / name).symlink_to(tmp_path / "EM", target_is_directory=True)
+        cfg["datasets"][name] = cfg["datasets"]["EM"]
+    visits = []
+    get_item = Crops.__getitem__
+
+    def record(self, index):
+        visits.append(("train" if self.training else "val", index))
+        return get_item(self, index)
+
+    monkeypatch.setattr(Crops, "__getitem__", record)
+    for step in (1, 2):
+        visits.clear()
+        train({**cfg, "steps": step}, torch.device("cpu"), 0, 1, step > 1)
+        assert visits[:3] == [("val", 0), ("val", 1), ("train", step - 1)]
+        assert len(visits[3:]) == 24
+    events = EventAccumulator(cfg["output"]).Reload()
+    assert [e.step for e in events.Scalars("val/EM/model/mae")] == [1, 2]
+
+
+def test_failed_sanity_check_stops_before_training_or_writes(cfg, tmp_path, monkeypatch):
+    def invalid_prediction(model, state, t, spacing):
+        return torch.full_like(state, float("nan"))
+
+    monkeypatch.setattr("voxeldit2.iso4nm.inference.predict.predict_clean", invalid_prediction)
+    monkeypatch.setattr(
+        cpt, "flow_loss", lambda *_: pytest.fail("Training started before validation")
+    )
+    with pytest.raises(FloatingPointError, match="Non-finite validation metrics"):
+        train(cfg, torch.device("cpu"), 0, 1, False)
+    assert not any((tmp_path / "run").iterdir())
 
 
 def test_tensorboard_panel_preserves_rows_and_slice_orientation():
     writer = Mock()
     raw = torch.arange(64.0).view(4, 4, 4)
-    x1 = raw[None, None]
-    log_validation(writer, 5, "EM", {}, x1, x1 + 100)
-    expected = torch.cat((raw[2], raw[:, 2], raw[:, :, 2]), dim=1)
-    tag, panel, step = writer.add_image.call_args.args
+    x1 = raw[None, None] / 255
+    panel = capture_panel(x1 + 150 / 255, FINE, (8, 4, 4), x1, x1 + 100 / 255, steps=35)
+    expected = torch.cat((raw[2], raw[:, 2], raw[:, :, 2]), dim=1).byte()
+    for (_, _, strip), offset in zip(panel, (0, 100, 150), strict=True):
+        assert torch.equal(strip, expected + offset)
+    log_validation(writer, 5, "EM", {}, panel)
+    tag, image, step = writer.add_image.call_args.args
     assert tag == "val/EM/input_above_prediction" and step == 5
-    assert torch.equal(panel, torch.cat((expected, expected + 100)))
+    assert image.dtype == np.uint8 and image.shape[-1] == 3
+    assert np.ptp(image[:, : image.shape[1] // 4]) > 0
+    legend = writer.add_text.call_args.args[1]
+    for label in (
+        "XY",
+        "XZ",
+        "YZ",
+        "Degraded input",
+        "Denoised output",
+        "35 Euler steps",
+        "Measured EM",
+    ):
+        assert label in legend
+
+
+def test_train_panel_keeps_only_first_crop_slices_and_respects_native_pitch():
+    raw = torch.arange(27.0).view(1, 1, 3, 3, 3) / 255
+    x1 = torch.ones(2, 1, 4, 4, 4)
+    x1[0].zero_()
+    pred = torch.full_like(x1, 0.75, requires_grad=True)
+    panel = capture_panel(
+        raw, (6, 6, 6), (6, 12, 6), x1, pred, state=x1 + 0.5, t=torch.tensor([0.25, 1.0])
+    )
+    assert [label for label, _, _ in panel] == [
+        "Noisy observation",
+        "Model input",
+        "Denoised output",
+        "Measured EM",
+    ]
+    assert "0.250" in panel[1][1] and "one pass" in panel[2][1]
+    for (_, _, strip), value in zip(panel[:3], (0, 128, 191), strict=True):
+        assert strip.device.type == "cpu" and strip.dtype == torch.uint8
+        assert strip.shape == (4, 12) and strip.eq(value).all()
+    # 4 nm centres at 2, 6, 10, 14 nm fall in native cells 0, 1, 1, 2.
+    index = torch.tensor([0, 1, 1, 2])
+    xy = raw[0, 0, 1][index][:, index]
+    assert torch.equal(panel[3][2][:, :4], (xy * 255).round().byte())
+
+
+def test_train_images_once_per_seen_dataset_at_epoch_end_without_extra_forwards(cfg, monkeypatch):
+    cfg.update(steps=5, eval_every=3, batch_size=4)
+    get_item, forward = Crops.__getitem__, VoxelDiT2.forward
+    calls = []
+
+    def named_crop(self, index):
+        name, *crop = get_item(self, index)
+        return ("ABABB"[index] if self.training else name), *crop
+
+    def count_forward(self, *args):
+        calls.append(self.training)
+        return forward(self, *args)
+
+    monkeypatch.setattr(Crops, "__getitem__", named_crop)
+    monkeypatch.setattr(VoxelDiT2, "forward", count_forward)
+    train(cfg, torch.device("cpu"), 0, 1, False)
+    assert calls.count(True) == 5
+    assert calls.count(False) == 2 * (1 + 8 * 2)  # sanity and two scheduled validations
+    events = EventAccumulator(cfg["output"]).Reload()
+    assert [e.step for e in events.Images("train/A/input_above_prediction")] == [3]
+    assert [e.step for e in events.Images("train/B/input_above_prediction")] == [3, 5]
+    assert [e.step for e in events.Images("val/EM/input_above_prediction")] == [3, 5]
+    legends = events.Tensors("train/B/legend/text_summary")
+    for event, source in zip(legends, (2, 4), strict=True):
+        text = event.tensor_proto.string_val[0].decode()
+        assert f"sample step {source}" in text and "Model input" in text and "one pass" in text
 
 
 def test_lightning_rich_bar_keeps_redirected_stdout_plain(cfg, monkeypatch, capsys):
@@ -297,6 +403,8 @@ def test_lightning_rich_bar_keeps_redirected_stdout_plain(cfg, monkeypatch, caps
     )
     train(cfg, torch.device("cpu"), 0, 1, False)
     log, display = capsys.readouterr()
+    assert display.index("Sanity Checking") < display.index("Epoch")
+    assert log.index("Sanity check: EM") < log.index("step=1/1")
     assert "Epoch" in display and "Validation" in display
     assert "loss:" in display and "native_mae:" in display and "lr:" in display
     assert "step=1/1" in log and "Saved " in log
@@ -319,6 +427,7 @@ def test_resume_mid_epoch_keeps_absolute_crops_validation_and_saves(cfg, monkeyp
     assert indices == list(range(5))
     events = EventAccumulator(cfg["output"]).Reload()
     assert [e.step for e in events.Scalars("val/EM/native_input/mae")] == [1, 2, 4, 5]
+    assert [e.step for e in events.Images("train/EM/input_above_prediction")] == [1, 2, 4, 5]
     log, display = capsys.readouterr()
     assert [line.split()[-1] for line in log.splitlines() if line.startswith("Saved ")] == [
         "1",
@@ -341,10 +450,12 @@ def test_validation_runs_full_trajectory_for_both_inputs_and_logs_final_volume(
     monkeypatch.setattr("voxeldit2.iso4nm.inference.predict.predict_clean", probe)
     monkeypatch.setattr(cpt, "log_validation", lambda *args: panels.append(args[-1]))
     train({**cfg, "val_diffusion_steps": steps}, torch.device("cpu"), 0, 1, False)
-    # Eight fixed views, each reconstructed from degraded and native inputs.
-    assert times == [i / steps for i in range(steps, 0, -1)] * 16
+    # One sanity view and eight fixed views, each with degraded and native inputs.
+    assert times == [i / steps for i in range(steps, 0, -1)] * 18
     assert len(panels) == 1
-    torch.testing.assert_close(panels[0], torch.full_like(panels[0], 1 / steps))
+    label, detail, output = panels[0][1]
+    assert label == "Denoised output" and f"{steps} Euler steps" in detail
+    assert output.eq(round(255 / steps)).all()
 
 
 @pytest.mark.parametrize("fault", ["weights", "moments", "metrics"])
@@ -355,6 +466,7 @@ def test_failed_update_never_replaces_a_good_checkpoint(cfg, tmp_path, monkeypat
     good = last.read_bytes()
     cfg.update(steps=3, save_every=2, eval_every=2 if fault == "metrics" else 3)
     if fault == "metrics":
+        cfg["num_sanity_val_steps"] = 0  # inject the failure at scheduled validation
         original = cpt.reconstruction_metrics
 
         def invalid_metrics(*args):
@@ -474,7 +586,9 @@ def test_setup_and_restart_before_first_checkpoint(cfg, tmp_path):
     with pytest.raises(FileExistsError, match="Unrelated"):
         train({**cfg, "output": str(tmp_path / "EM")}, torch.device("cpu"), 0, 1, False)
     output.mkdir()
-    OmegaConf.save(cfg, output / "config.yaml")
+    previous = cfg.copy()
+    del previous["num_sanity_val_steps"]
+    OmegaConf.save(previous, output / "config.yaml")
     partial = output / "last.pt.tmp"
     partial.write_bytes(b"incomplete")
     with pytest.raises(FileNotFoundError, match="No checkpoint"):
@@ -527,5 +641,7 @@ def test_cpu_resume_rejects_conflicts_and_changed_inputs(cfg, tmp_path):
         for method in ("trilinear", "model")
         for metric in ("mae", "psnr", "ssim")
     }
-    panel = events.Images("val/EM/input_above_prediction")[-1]
-    assert (panel.step, panel.width, panel.height) == (2, 48, 32)
+    val = events.Images("val/EM/input_above_prediction")[-1]
+    training = events.Images("train/EM/input_above_prediction")[-1]
+    assert val.step == training.step == 2
+    assert val.width == training.width and training.height > val.height

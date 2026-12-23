@@ -4,7 +4,7 @@ import pytest
 import torch
 from einops import reduce
 
-from voxeldit2.iso4nm.datasets.lazy import Crops, _crop
+from voxeldit2.iso4nm.datasets.lazy import Crops, _crop, _orient_crops
 from voxeldit2.iso4nm.losses import seam_loss
 from voxeldit2.iso4nm.transforms import (
     FINE,
@@ -105,6 +105,57 @@ def test_no_crop_intersects_held_out_sections():
     for _ in range(100):
         patch = _crop(raw, (10, 4, 4), rng, (35, 67))
         assert patch.max() < 75 or patch.min() >= 107
+
+
+@pytest.mark.parametrize("batch_size", [4, 16, 20])
+def test_training_shuffles_16_orientations_without_changing_validation(
+    tmp_path, tiny_grids, batch_size
+):
+    folder = tmp_path / "EM"
+    folder.mkdir()
+    # Exactly one possible crop, with a distinct value at each coordinate.
+    raw = np.arange(1, 33, dtype=np.uint8).reshape(2, 4, 4)
+    for role in ("train", "val"):
+        with h5py.File(folder / f"{role}.h5", "w") as f:
+            f["main"] = raw
+    spec = {"spacing": [16, 8, 8], "train": ["train.h5"], "val": ["val.h5"]}
+    cfg = dict(data_root=tmp_path, datasets={"EM": spec}, seed=42, batch_size=batch_size, crop=8)
+    train = Crops(cfg, True)
+    expected = {
+        np.rot90(raw[::depth, :, ::mirror], k, axes=(1, 2)).tobytes()
+        for depth in (1, -1)
+        for mirror in (1, -1)
+        for k in range(4)
+    }
+    section_axes = set()
+    for index in range(12):
+        _, batch, spacing, observed = train[index]
+        section_axis = spacing.index(16)
+        section_axes.add(section_axis)
+        assert observed[section_axis] == 16
+        assert batch.shape == (batch_size, 1, *native_shape(8, spacing))
+        views = batch[:, 0].movedim(section_axis + 1, 1).mul(255).round().byte().numpy()
+        for start in range(0, batch_size, 16):
+            block = views[start : start + 16]
+            orientations = {view.tobytes() for view in block}
+            assert orientations <= expected and len(orientations) == len(block)
+    assert section_axes == {0, 1, 2}
+    torch.testing.assert_close(train[3][1], Crops(cfg, True)[3][1])
+    _, validation, spacing, _ = Crops(cfg, False)[0]
+    assert spacing == (16, 8, 8)
+    torch.testing.assert_close(validation, torch.from_numpy(raw)[None, None].float() / 255)
+
+
+def test_unequal_pitches_only_allow_per_crop_flips():
+    spacing, observed = (12, 8, 6), (12, 12, 6)
+    crops = [np.arange(24).reshape(2, 3, 4) + 24 * i for i in range(8)]
+    views, pitch, coarse = _orient_crops(crops, spacing, observed, np.random.default_rng(5))
+    undo = tuple(pitch.index(s) for s in spacing)
+    assert tuple(coarse[i] for i in undo) == observed
+    assert len({(view - 24 * i).tobytes() for i, view in enumerate(views)}) == 8
+    for crop, view in zip(crops, views, strict=True):
+        assert np.shares_memory(crop, view)
+        assert view.transpose(undo).shape == crop.shape
 
 
 def test_missing_input_and_single_plane_validation_fail_at_setup(tmp_path, tiny_grids):

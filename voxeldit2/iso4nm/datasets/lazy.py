@@ -1,6 +1,7 @@
 """Lazy, raw-only HDF5 batches. Each batch shares a physical sampling grid."""
 
 import json
+from itertools import combinations, product
 from pathlib import Path
 
 import h5py
@@ -10,6 +11,8 @@ from einops import rearrange
 from torch.utils.data import Dataset
 
 from ..transforms import degraded_spacing, native_shape, validate_grid
+
+_FLIP_AXES = tuple(axes for n in range(4) for axes in combinations(range(3), n))
 
 
 def raw_spacing(raw, configured=None):
@@ -68,6 +71,31 @@ def _crop(raw, shape, rng, exclude_z):
         if np.count_nonzero(patch) > 0.7 * patch.size and patch.std() > 2:
             return patch
     raise ValueError(f"No nonblank tissue found in {raw.file.filename}")
+
+
+def _orient_crops(crops, spacing, observed, rng):
+    """Shuffle distinct flips and quarter-turns while keeping one physical grid per batch."""
+    order = rng.permutation(3)
+    spacing = tuple(spacing[i] for i in order)
+    observed = tuple(observed[i] for i in order)
+
+    # Only equal-pitch axes can swap independently across crops in the same batch.
+    planes = [(i, j) for i, j in combinations(range(3), 2) if spacing[i] == spacing[j]]
+    turns = [None]
+    if planes:
+        turns.append(planes[rng.integers(len(planes))])
+    variants = list(product(turns, _FLIP_AXES))
+    views = []
+    for i, crop in enumerate(crops):
+        slot = i % len(variants)
+        if slot == 0:
+            rng.shuffle(variants)
+        plane, flips = variants[slot]
+        view = crop.transpose(order)
+        if plane is not None:
+            view = np.rot90(view, axes=plane)
+        views.append(np.flip(view, axis=flips))
+    return views, spacing, observed
 
 
 def _files(root, patterns):
@@ -168,12 +196,9 @@ class Crops(Dataset):
         path = files[rng.integers(len(files)) if self.training else (index // n) % len(files)]
         samples, entry = self._samples(spec, path, rng, self.batch)
         spacing = entry["spacing"]
-        lo, hi = entry["bounds"]
-        x = torch.from_numpy(np.stack(samples)).float().sub_(lo).div_(hi - lo).clamp_(0, 1)
         observed = degraded_spacing(spacing, rng, self.training)
         if self.training:
-            order = rng.permutation(3).tolist()
-            x = x.permute(0, *(i + 1 for i in order))
-            spacing = tuple(spacing[i] for i in order)
-            observed = tuple(observed[i] for i in order)
+            samples, spacing, observed = _orient_crops(samples, spacing, observed, rng)
+        lo, hi = entry["bounds"]
+        x = torch.from_numpy(np.stack(samples)).float().sub_(lo).div_(hi - lo).clamp_(0, 1)
         return name, rearrange(x, "batch z y x -> batch 1 z y x"), spacing, observed

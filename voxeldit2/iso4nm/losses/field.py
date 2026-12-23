@@ -21,7 +21,7 @@ def seam_loss(correction, patch):
     return torch.stack(jumps).mean()
 
 
-def flow_loss(model, raw, spacing, observed, side, patch, seed):
+def flow_loss(model, raw, spacing, observed, side, patch, seed, *, on_prediction=None):
     rng = torch.Generator(device=raw.device).manual_seed(seed)
     x1 = observation(raw, spacing, observed, side, rng)
     # This lift defines the path, never a fabricated high-resolution label.
@@ -29,6 +29,8 @@ def flow_loss(model, raw, spacing, observed, side, patch, seed):
     t = torch.rand(len(raw), device=raw.device, generator=rng).mul_(1.25).clamp_max_(1)
     state = torch.lerp(x0, x1, rearrange(t, "batch -> batch 1 1 1 1"))
     pred = predict_clean(model, state, t, observed)
+    if on_prediction is not None:
+        on_prediction(x1, state, pred.detach(), t)
     projected, target = measured(pred, raw, spacing)
     mse = F.mse_loss(projected, target)
     mae = F.l1_loss(projected, target)

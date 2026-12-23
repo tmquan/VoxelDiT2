@@ -64,6 +64,17 @@ usable training crop from every source and replays all fixed validation crops.
 For the default run, confirm 16 training volumes, 4 validation volumes and
 8 visible CUDA devices before continuing.
 
+### Automatic sanity check
+
+On fresh starts and resumes, Lightning shows **Sanity Checking** before the
+first optimizer update. By default it checks the first two validation groups
+(`num_sanity_val_steps=2`): SNEMI3D and CREMI3D. Each worker runs one fixed
+crop per group through both reconstruction paths with `val_diffusion_steps`
+(default 35). This runs the model, unlike `--check`.
+
+Sanity checks do not advance the step, save checkpoints or log TensorBoard
+metrics. Scheduled validation still covers every group.
+
 ### Optional smoke test: 1 GPU, 2 training steps
 
 This runs training, validation and checkpointing in a separate directory.
@@ -116,10 +127,10 @@ before any redirection. Use a separate run directory for each grid, and
 resume with the original crop size.
 
 [Defaults](configs/iso4nm_cpt.yaml): local PixelDiT2-H/16 weights, 16³-voxel
-patches, BF16 mixed precision, 2 crops/GPU and 100,000 optimizer steps.
-Global batch size on eight GPUs is 16.
+patches, BF16 mixed precision and 100,000 optimizer steps. Global batch size
+is `batch_size` times the number of GPUs (128 for 16 crops on each of 8 GPUs).
 
-Validation runs every 500 training steps and at the end. Each validation
+Scheduled validation runs every 500 training steps and at the end. Each validation
 volume uses **35 reverse diffusion steps** (`val_diffusion_steps=35`).
 Changing `val_diffusion_steps` can affect validation time and scores. It
 does not change the training length (`steps`) or validation interval (`eval_every`).
@@ -179,14 +190,24 @@ changed `output=...`, use that directory instead. Rank zero writes:
   compares `model` with `trilinear` using `mae`, `psnr` and `ssim` after
   synthetic degradation. `val/{dataset}/native_input/mae` separately measures
   consistency with the original observations without degrading the input.
-- **Images** (at validation): `val/{dataset}/input_above_prediction` shows
-  central XY, XZ and YZ slices, left to right. The upper row is the degraded
-  input and the lower row is the final reconstruction used for scoring.
+- **Images** (each epoch end, normally every 500 steps and at the final step):
+  `train/{dataset}/input_above_prediction` and `val/{dataset}/input_above_prediction`.
+  Each panel labels its central **XY, XZ, YZ** slices from left to right.
+  The matching `{stage}/{dataset}/legend` text card gives the sample step,
+  epoch-end step, row meanings and ZYX spacing in nanometres.
 
-The default split uses eight fixed crops per dataset regardless of GPU count.
-Both the degraded and native inputs use the configured diffusion step count.
-Metrics average those crops; images use the first crop. Step timing is printed
-to the console, not TensorBoard.
+Training rows, top to bottom: noisy observation `x1`, actual model input
+`x(t)` at the sampled diffusion time, single-pass denoised estimate, and
+measured EM. Axes follow the training augmentation. Rank zero keeps only
+the first crop's 2D slices for each dataset it sees that epoch. The estimate
+comes from the original training pass before its update, with no extra inference.
+
+Validation rows: degraded input `x1`, final denoised output after the configured
+Euler steps (35 by default), and measured EM. Metrics average eight fixed
+crops per dataset by default; images show the first one. In both panels the
+measured EM is displayed on the 4 nm grid by nearest cell, not as 4 nm ground
+truth. Both validation paths use the same diffusion step count. Sanity checks
+write no images. Step timing goes to the status log, not TensorBoard.
 
 ## What is supervised
 
@@ -203,8 +224,18 @@ At 4 nm spacing, 480³ covers 1,920 nm per axis: 64×320×320, 48×480×480 or
 not ratios of rounded array sizes. Reduction averages whole blocks on aligned
 integer grids and weights cells by physical overlap for fractional or shifted grids.
 
-On anisotropic data we degrade a measured in-plane axis, permute axes and
-their pitches together, and add noise. Some batches keep the native pitch.
+Training shuffles Z, Y and X together with their voxel spacings once per
+batch. Within that grid, each group of 16 independent crops gets all **16
+orientations** in random order: eight combinations of axis flips, each with
+or without a 90° turn in an equal-spacing plane. The plane can be XY, XZ
+or YZ after the shuffle. Smaller batches sample without replacement. If all
+three pitches differ, only the eight flips preserve the shared grid.
+
+The loader reorients the native crop before generating both the target and
+the noisy observation. It never duplicates the batch or interpolates a
+rotation. Validation, sanity checks and inference keep the original orientation.
+On anisotropic data we degrade a measured in-plane axis and add noise.
+Some batches keep the native pitch.
 The flow starts at the interpolated observation (`t=1`). Its clean endpoint
 (`t=0`) averages back to the original measurements. Whole-cell ratios use
 repetition; fractional ratios use a correction computed from cell overlaps.

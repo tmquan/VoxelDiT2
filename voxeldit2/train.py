@@ -24,6 +24,7 @@ def load_config(path, overrides):
         if key == "init":
             explicit_scratch = value == "null"
     config = OmegaConf.load(path)
+    config.setdefault("num_sanity_val_steps", 2)
     config.setdefault("val_diffusion_steps", 35)
     OmegaConf.set_struct(config, True)
     cli = OmegaConf.from_dotlist(overrides)
@@ -37,13 +38,14 @@ def load_config(path, overrides):
         "batch_size",
         "log_every",
         "eval_every",
+        "num_sanity_val_steps",
         "val_diffusion_steps",
         "save_every",
         "workers",
         "warmup",
         "seed",
     ):
-        minimum = 0 if key in ("workers", "warmup", "seed") else 1
+        minimum = 0 if key in ("workers", "warmup", "seed", "num_sanity_val_steps") else 1
         if type(cfg[key]) is not int or cfg[key] < minimum:
             raise ValueError(f"{key} must be an integer >= {minimum}")
     if type(cfg["lr"]) not in (float, int) or not math.isfinite(cfg["lr"]) or cfg["lr"] <= 0:

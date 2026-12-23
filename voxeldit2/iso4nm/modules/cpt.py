@@ -19,7 +19,7 @@ from pytorch_lightning.callbacks.progress.rich_progress import RichProgressBarTh
 from pytorch_lightning.strategies import DDPStrategy
 from torch.utils.data import DataLoader
 
-from ..callbacks import log_training, log_validation
+from ..callbacks import capture_panel, log_panel, log_training, log_validation
 from ..datasets import Crops
 from ..inference import reconstruct
 from ..losses import flow_loss
@@ -94,10 +94,10 @@ def train(cfg, device, rank, world, resume):
                 raise FileExistsError(f"{last} exists: use --resume or choose a new output=...")
             if not resume and any(out.iterdir()):
                 previous = out / "config.yaml"
-                if (
-                    not previous.is_file()
-                    or OmegaConf.to_container(OmegaConf.load(previous)) != cfg
-                ):
+                saved = OmegaConf.load(previous) if previous.is_file() else None
+                if OmegaConf.is_dict(saved):
+                    saved.setdefault("num_sanity_val_steps", cfg["num_sanity_val_steps"])
+                if saved != cfg:
                     raise FileExistsError(f"Unrelated files in {out}; use a new output=...")
                 print("No completed checkpoint; restarting from step 1.", flush=True)
         if resume:
@@ -132,7 +132,7 @@ def train(cfg, device, rank, world, resume):
             max_epochs=math.ceil(cfg["steps"] / interval) - module.start // interval,
             reload_dataloaders_every_n_epochs=1,
             use_distributed_sampler=False,
-            num_sanity_val_steps=0,
+            num_sanity_val_steps=cfg["num_sanity_val_steps"],
             enable_checkpointing=False,
             enable_model_summary=False,
             logger=False,
@@ -157,6 +157,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         }
         self.last = last
         self.writer = None
+        self.train_panels = {}
         # Rich redirects print() during live updates. Keep redirected stdout plain for cpt.log.
         self.report = partial(print, file=None if sys.stdout.isatty() else sys.stdout, flush=True)
         self.start = 0
@@ -246,8 +247,13 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         self.stats = torch.zeros(3, device=self.device)
 
     def training_step(self, batch, batch_idx):
-        _, raw, spacing, observed = batch
+        name, raw, spacing, observed = batch
         cfg, step = self.cfg, self.step + 1
+
+        def capture(x1, state, pred, t):
+            panel = capture_panel(raw, spacing, observed, x1, pred, state=state, t=t)
+            self.train_panels[name] = step, panel
+
         lr = _learning_rate(step, cfg["lr"], cfg["warmup"], self.schedule_steps)
         optimizer = self.optimizers()
         optimizer.param_groups[0]["lr"] = lr
@@ -260,6 +266,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             cfg["crop"],
             self.model.patch,
             cfg["seed"] + (step - 1) * self.trainer.world_size + self.global_rank,
+            on_prediction=capture if self.writer and name not in self.train_panels else None,
         )
         _require_finite((loss,), self.device, f"loss at step {step}")
         self.manual_backward(loss)
@@ -289,10 +296,15 @@ class VoxelDiT2CPTModule(pl.LightningModule):
     def validation_step(self, batch, batch_idx):
         dataset, step = self.val_set, self.step
         diffusion_steps = self.cfg["val_diffusion_steps"]
-        if self.writer and batch_idx == 0:
-            self.report(f"step={step} validation: {diffusion_steps} diffusion steps per volume")
         name = dataset.groups[batch][0]
         indices = dataset.validation_indices(batch)
+        if self.trainer.sanity_checking:
+            # A Lightning batch here represents a dataset group. Probe one view per rank.
+            indices = indices[: self.trainer.world_size]
+            if self.trainer.is_global_zero:
+                self.report(f"Sanity check: {name}, {diffusion_steps} diffusion steps per volume")
+        elif self.writer and batch_idx == 0:
+            self.report(f"step={step} validation: {diffusion_steps} diffusion steps per volume")
         scores = torch.zeros(len(indices), 7, device=self.device)
         for view in range(self.global_rank, len(indices), self.trainer.world_size):
             _, raw, spacing, observed = dataset[indices[view]]
@@ -308,14 +320,14 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             metrics["native_input/mae"] = (y - target).abs().mean()
             scores[view] = torch.stack(list(metrics.values()))
             if view == 0 and self.writer:
-                panel = x1, pred
+                panel = capture_panel(raw, spacing, observed, x1, pred, steps=diffusion_steps)
         if dist.is_initialized():
             dist.all_reduce(scores)
         if not torch.isfinite(scores).all():
             raise FloatingPointError(f"Non-finite validation metrics for {name} at step {step}")
         if self.writer:
             row = dict(zip(metrics, scores.mean(0).tolist(), strict=True))
-            log_validation(self.writer, step, name, row, *panel)
+            log_validation(self.writer, step, name, row, panel)
             self.report(
                 f"step={step} {name} native " + " ".join(f"{k}={v:.4f}" for k, v in row.items())
             )
@@ -325,6 +337,11 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             self._save_if_due()
 
     def on_train_epoch_end(self):
+        if self.writer:
+            for name, (sample_step, panel) in self.train_panels.items():
+                log_panel(self.writer, self.step, "train", name, panel, sample_step=sample_step)
+            self.train_panels.clear()
+            self.writer.flush()
         # Never publish an interval's last step before validation succeeds.
         self._save_if_due()
 
