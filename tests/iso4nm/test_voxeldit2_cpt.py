@@ -19,7 +19,13 @@ from voxeldit2.iso4nm.losses import flow_loss
 from voxeldit2.iso4nm.models import load_pixeldit2
 from voxeldit2.iso4nm.models.layers import rotary_grid, rotate
 from voxeldit2.iso4nm.modules import cpt, train
-from voxeldit2.iso4nm.transforms import FINE, measured, native_shape, observation
+from voxeldit2.iso4nm.transforms import (
+    FINE,
+    match_measurements,
+    measured,
+    native_shape,
+    observation,
+)
 from voxeldit2.train import check_inputs, load_config
 
 
@@ -184,7 +190,7 @@ def test_isotropic_grids_and_patch_counts(overrides, side, token_counts, batch_s
     cfg = load_config("configs/iso4nm_cpt.yaml", [*overrides, f"batch_size={batch_size}"])
     assert cfg["crop"] == side and cfg["batch_size"] == batch_size
     assert cfg["num_sanity_val_steps"] == 2
-    assert cfg["eval_every"] == 500 and cfg["val_diffusion_steps"] == 35
+    assert cfg["eval_every"] == 500 and cfg["val_diffusion_steps"] == 1
     for spacing, shape in (
         ((30, 6, 6), (side * 2 // 15, side * 2 // 3, side * 2 // 3)),
         ((40, 4, 4), (side // 10, side, side)),
@@ -299,6 +305,11 @@ def test_sanity_checks_two_groups_before_training_and_resume(cfg, tmp_path, monk
         assert len(visits[3:]) == 24
     events = EventAccumulator(cfg["output"]).Reload()
     assert [e.step for e in events.Scalars("val/EM/model/mae")] == [1, 2]
+    means = events.Scalars("val/mean_corrected_mae")
+    assert [e.step for e in means] == [1, 2]
+    for i, event in enumerate(means):
+        scores = [events.Scalars(f"val/{name}/corrected/mae")[i].value for name in cfg["datasets"]]
+        assert event.value == pytest.approx(np.mean(scores))
 
 
 def test_failed_sanity_check_stops_before_training_or_writes(cfg, tmp_path, monkeypatch):
@@ -334,6 +345,7 @@ def test_tensorboard_panel_preserves_rows_and_slice_orientation():
         "YZ",
         "Degraded input",
         "Denoised output",
+        "Corrected",
         "35 Euler steps",
         "Measured EM",
     ):
@@ -441,21 +453,100 @@ def test_resume_mid_epoch_keeps_absolute_crops_validation_and_saves(cfg, monkeyp
 def test_validation_runs_full_trajectory_for_both_inputs_and_logs_final_volume(
     cfg, monkeypatch, steps
 ):
-    times, panels = [], []
+    times, panels, corrected = [], [], []
 
     def probe(model, state, t, spacing):
         times.append(t)
         return torch.full_like(state, t)
 
+    def project(pred, samples, pitch):
+        assert pred.eq(1 / steps).all()
+        corrected.append(match_measurements(pred, samples, pitch))
+        return corrected[-1]
+
     monkeypatch.setattr("voxeldit2.iso4nm.inference.predict.predict_clean", probe)
+    monkeypatch.setattr(cpt, "match_measurements", project)
     monkeypatch.setattr(cpt, "log_validation", lambda *args: panels.append(args[-1]))
     train({**cfg, "val_diffusion_steps": steps}, torch.device("cpu"), 0, 1, False)
     # One sanity view and eight fixed views, each with degraded and native inputs.
     assert times == [i / steps for i in range(steps, 0, -1)] * 18
-    assert len(panels) == 1
+    assert len(corrected) == 18 and len(panels) == 1
     label, detail, output = panels[0][1]
     assert label == "Denoised output" and f"{steps} Euler steps" in detail
-    assert output.eq(round(255 / steps)).all()
+    assert "Corrected" in detail
+    assert torch.equal(output[:, :16], (corrected[2][0, 0, 8] * 255).round().byte())
+
+
+def test_validation_cannot_correct_with_hidden_detail_or_interpolated_means(cfg, monkeypatch):
+    # Both targets have identical 8 nm averages, but different within-cell detail.
+    base = torch.tensor([0.375, 0.375, 0.625, 0.625]).repeat(4).expand(1, 1, 16, 16, 16)
+    detail = torch.tensor([-0.125, 0.125]).repeat(8)
+    original, score = Crops.__getitem__, cpt.reconstruction_metrics
+    errors = []
+
+    def paired_crops(self, index):
+        if self.training:
+            return original(self, index)
+        return "EM", base + (index % 2) * detail, FINE, (4, 4, 8)
+
+    def compare(candidates, raw, spacing):
+        assert not torch.equal(candidates["trilinear"], base)
+        torch.testing.assert_close(candidates["corrected"], base)
+        result = score(candidates, raw, spacing)
+        errors.append(result["corrected/mae"].item())
+        return result
+
+    monkeypatch.setattr(Crops, "__getitem__", paired_crops)
+    monkeypatch.setattr(cpt, "reconstruct", lambda model, x, pitch, steps: torch.full_like(x, 0.25))
+    monkeypatch.setattr(cpt, "reconstruction_metrics", compare)
+    train({**cfg, "num_sanity_val_steps": 0}, torch.device("cpu"), 0, 1, False)
+    assert errors == [0, 0.125] * 4
+    events = EventAccumulator(cfg["output"]).Reload()
+    assert events.Scalars("val/EM/native_input/corrected_mae")[0].value == 0
+    assert events.Scalars("val/mean_corrected_mae")[0].value == 0.0625
+
+
+def test_best_uses_corrected_validation_between_regular_saves_and_survives_resume(
+    cfg, tmp_path, monkeypatch
+):
+    cfg.update(steps=3, eval_every=1, save_every=1000)
+    # Sanity has the lowest error, but is not an eligible snapshot.
+    scores = iter([0] + [0.3] * 8 + [0.1] * 8 + [0.2] * 8 + [0] + [0.4] * 8)
+    original = cpt.reconstruction_metrics
+
+    def score(*args):
+        metrics = original(*args)
+        mae = next(scores)
+        metrics["corrected/mae"].fill_(mae)
+        metrics["model/mae"].fill_(1 - mae)
+        return metrics
+
+    monkeypatch.setattr(cpt, "reconstruction_metrics", score)
+    run = tmp_path / "run"
+    for end in (3, 4):
+        train({**cfg, "steps": end}, torch.device("cpu"), 0, 1, end == 4)
+        best = torch.load(run / "best.pt", weights_only=True)
+        assert best["step"] == 2 and best["mean_corrected_mae"] == pytest.approx(0.1)
+        assert "optimizer" not in best
+        VoxelDiT2(**best["config"]["model"]).load_state_dict(best["model"])
+        assert torch.load(run / "last.pt", weights_only=True)["step"] == end
+
+
+@pytest.mark.parametrize("fault", ["score", "manifest"])
+def test_resume_refuses_invalid_best_before_writing(cfg, tmp_path, fault):
+    device = torch.device("cpu")
+    train(cfg, device, 0, 1, False)
+    run = tmp_path / "run"
+    best = torch.load(run / "best.pt", weights_only=True)
+    if fault == "score":
+        best["mean_corrected_mae"] = float("nan")
+    else:
+        best["manifest"]["val"].clear()
+    torch.save(best, run / "best.pt")
+    before = {p.name: p.read_bytes() for p in run.iterdir()}
+    with pytest.raises(ValueError, match="validation"):
+        train({**cfg, "steps": 2}, device, 0, 1, True)
+    assert {p.name: p.read_bytes() for p in run.iterdir()} == before
 
 
 @pytest.mark.parametrize("fault", ["weights", "moments", "metrics"])
@@ -463,7 +554,9 @@ def test_failed_update_never_replaces_a_good_checkpoint(cfg, tmp_path, monkeypat
     device = torch.device("cpu")
     train(cfg, device, 0, 1, False)
     last = tmp_path / "run" / "last.pt"
+    best = tmp_path / "run" / "best.pt"
     good = last.read_bytes()
+    good_best = best.read_bytes()
     cfg.update(steps=3, save_every=2, eval_every=2 if fault == "metrics" else 3)
     if fault == "metrics":
         cfg["num_sanity_val_steps"] = 0  # inject the failure at scheduled validation
@@ -491,6 +584,7 @@ def test_failed_update_never_replaces_a_good_checkpoint(cfg, tmp_path, monkeypat
     with pytest.raises(FloatingPointError, match="Non-finite"):
         train(cfg, device, 0, 1, True)
     assert last.read_bytes() == good
+    assert best.read_bytes() == good_best
 
 
 def test_extended_run_preserves_initialization_and_original_lr_curve(cfg, tmp_path):
@@ -635,10 +729,12 @@ def test_cpu_resume_rejects_conflicts_and_changed_inputs(cfg, tmp_path):
         "train/native_mae",
         "train/seam",
         "train/lr",
+        "val/mean_corrected_mae",
         "val/EM/native_input/mae",
+        "val/EM/native_input/corrected_mae",
     } | {
         f"val/EM/{method}/{metric}"
-        for method in ("trilinear", "model")
+        for method in ("trilinear", "backprojection", "model", "corrected")
         for metric in ("mae", "psnr", "ssim")
     }
     val = events.Images("val/EM/input_above_prediction")[-1]

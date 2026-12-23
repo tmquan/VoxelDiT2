@@ -13,7 +13,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--checkpoint", default="outputs/cpt/last.pt")
+    parser.add_argument(
+        "--checkpoint", type=Path, help="Defaults to outputs/cpt/best.pt, falling back to last.pt"
+    )
     parser.add_argument(
         "--spacing",
         type=float,
@@ -23,7 +25,9 @@ def main():
     )
     parser.add_argument("--steps", type=int, default=1)
     args = parser.parse_args()
-    ckpt = torch.load(args.checkpoint, weights_only=True, map_location="cpu", mmap=True)
+    best = Path("outputs/cpt/best.pt")
+    checkpoint = args.checkpoint or (best if best.is_file() else best.with_name("last.pt"))
+    ckpt = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
     cfg = ckpt["config"]
     validate_crop(cfg["crop"], cfg["model"]["patch"], cfg["model"]["ar"])
     model = VoxelDiT2(**cfg["model"])

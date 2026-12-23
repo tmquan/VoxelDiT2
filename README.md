@@ -61,7 +61,7 @@ python scripts/train.py --config configs/iso4nm_cpt.yaml --check
 
 The check validates the local weights, checks split membership, samples a
 usable training crop from every source and replays all fixed validation crops.
-For the default run, confirm 16 training volumes, 4 validation volumes and
+For the default run, confirm 16 training volumes, 5 validation volumes and
 8 visible CUDA devices before continuing.
 
 ### Automatic sanity check
@@ -70,7 +70,7 @@ On fresh starts and resumes, Lightning shows **Sanity Checking** before the
 first optimizer update. By default it checks the first two validation groups
 (`num_sanity_val_steps=2`): SNEMI3D and CREMI3D. Each worker runs one fixed
 crop per group through both reconstruction paths with `val_diffusion_steps`
-(default 35). This runs the model, unlike `--check`.
+(default 1) and a final measurement correction. This runs the model, unlike `--check`.
 
 Sanity checks do not advance the step, save checkpoints or log TensorBoard
 metrics. Scheduled validation still covers every group.
@@ -87,7 +87,7 @@ CUDA_VISIBLE_DEVICES="0" \
 OMP_NUM_THREADS=2 \
 PYTHONPATH="$(pwd)" \
 python scripts/train.py --config configs/iso4nm_cpt.yaml \
-  steps=2 val_diffusion_steps=1 output=outputs/check
+  steps=2 output=outputs/check
 ```
 
 ### Full CPT: 8 GPUs, 100,000 steps
@@ -128,12 +128,13 @@ resume with the original crop size.
 
 [Defaults](configs/iso4nm_cpt.yaml): local PixelDiT2-H/16 weights, 16³-voxel
 patches, BF16 mixed precision and 100,000 optimizer steps. Global batch size
-is `batch_size` times the number of GPUs (128 for 16 crops on each of 8 GPUs).
+is `batch_size` times the number of GPUs (16 for 2 crops on each of 8 GPUs).
 
-Scheduled validation runs every 500 training steps and at the end. Each validation
-volume uses **35 reverse diffusion steps** (`val_diffusion_steps=35`).
-Changing `val_diffusion_steps` can affect validation time and scores. It
-does not change the training length (`steps`) or validation interval (`eval_every`).
+Scheduled validation runs every 500 training steps and at the end. Both validation
+and export default to **one reverse step and one measurement correction**.
+`val_diffusion_steps` controls the number of model passes per validation volume.
+The correction runs only after the last pass. Neither changes the training
+length (`steps`), validation interval (`eval_every`) or training loss.
 
 Each diffusion step uses the same transformer to refine 120³ → 240³ → 480³
 (27,000 fine tokens) or 60³ → 120³ → 240³ (3,375 fine tokens). The 60³ and
@@ -148,13 +149,19 @@ Only the literal `init=null` override requests scratch training.
 
 ### Checkpoints and resume
 
-The first step, every 1,000 steps and the final step save `<output>/last.pt`
-(default: `outputs/cpt/last.pt`).
-Allow ~24 GB for two snapshots. The checkpoint contains model and optimizer
-state, step, original learning-rate schedule, config, GPU count and resolved
-input manifest. Only one job can write a run directory at a time. Nonfinite
-loss, validation metrics, weights or optimizer state stop the workers before
-the last good checkpoint is replaced.
+- `last.pt` is for **resume**. The first step, every 1,000 steps and the final
+  step save model and optimizer state, step, original learning-rate schedule,
+  config, GPU count and resolved input manifest.
+- `best.pt` is for **inference**. After each complete validation, rank zero saves
+  the model if `val/mean_corrected_mae` improves, including between `last.pt`
+  saves. This is the equally weighted mean of the datasets' corrected MAEs on
+  synthetic degradation. Resume keeps the previous best, even if it is newer
+  than `last.pt`. Sanity checks and native-input consistency never select weights.
+
+Both files live in `output` (default `outputs/cpt`). Allow about 30 GB for
+checkpoints including temporary files, plus room for TensorBoard logs. Only one
+job can write a run directory at a time. Nonfinite loss, validation metrics,
+weights or optimizer state stop the workers before replacing good checkpoints.
 
 The first loss is printed **before** the first save. Wait for
 `Saved outputs/cpt/last.pt at step 1` in `cpt.log` before stopping. `last.pt.tmp` is
@@ -165,8 +172,9 @@ contains the matching `config.yaml` but no `last.pt`, repeat the command
 Resume with the original `output=...`, GPU count, data and training settings.
 The trainer rejects a different `val_diffusion_steps` to keep TensorBoard
 curves comparable. The original initializer is not needed to load a checkpoint.
-Use a new `output=...` for different settings. Checkpoints from
-before configurable validation require `val_diffusion_steps=1` to resume.
+Use a new `output=...` for different settings. To resume an older 35-step
+run, pass `val_diffusion_steps=35`. Checkpoints from before configurable
+validation use the one-step default.
 Resume checks the data manifest and restores the AdamW history for every
 parameter before changing `config.yaml` or writing TensorBoard events. Missing
 moments or step counters that disagree with the checkpoint stop the run.
@@ -187,9 +195,13 @@ changed `output=...`, use that directory instead. Rank zero writes:
   `train/native_mae`, `train/seam` and `train/lr`. The loss is native MSE +
   0.1 × native MAE + 0.05 × patch-boundary penalty.
 - **Validation** (every 500 steps and final step): `val/{dataset}/{method}/{metric}`
-  compares `model` with `trilinear` using `mae`, `psnr` and `ssim` after
-  synthetic degradation. `val/{dataset}/native_input/mae` separately measures
-  consistency with the original observations without degrading the input.
+  reports `mae`, `psnr` and `ssim` after synthetic degradation. Compare `model`
+  (before correction) and `corrected` (the exported method) with `trilinear`
+  and `backprojection` (three interpolated residual updates followed by the
+  same final correction, without a model). Lower `val/mean_corrected_mae` is better.
+- **Input consistency**: `val/{dataset}/native_input/mae` and `corrected_mae`
+  measure agreement before and after correction with no synthetic degradation.
+  A small error here does not show that missing detail was recovered.
 - **Images** (each epoch end, normally every 500 steps and at the final step):
   `train/{dataset}/input_above_prediction` and `val/{dataset}/input_above_prediction`.
   Each panel labels its central **XY, XZ, YZ** slices from left to right.
@@ -202,19 +214,19 @@ measured EM. Axes follow the training augmentation. Rank zero keeps only
 the first crop's 2D slices for each dataset it sees that epoch. The estimate
 comes from the original training pass before its update, with no extra inference.
 
-Validation rows: degraded input `x1`, final denoised output after the configured
-Euler steps (35 by default), and measured EM. Metrics average eight fixed
-crops per dataset by default; images show the first one. In both panels the
-measured EM is displayed on the 4 nm grid by nearest cell, not as 4 nm ground
-truth. Both validation paths use the same diffusion step count. Sanity checks
-write no images. Step timing goes to the status log, not TensorBoard.
+Validation rows: degraded input `x1`, corrected denoised output and measured EM.
+Metrics average eight fixed crops per dataset by default; images show the first
+one. In both panels the measured EM is displayed on the 4 nm grid by nearest
+cell, not as 4 nm ground truth. Both validation paths use the same diffusion
+step count. Sanity checks write no images. Step timing goes to the status log,
+not TensorBoard.
 
 ## What is supervised
 
 All arrays and pitch tuples are **ZYX**. The loader samples raw uint8 `main`
 HDF5 crops, balanced across SNEMI3D/Kasthuri, CREMI3D and MICrONS. It holds out
 AC3/AC4 (including their section range in the large training volume), CREMI C
-and the MICrONS x70000/y90000 crop. Input files are read-only. Intensities
+and C+, and the MICrONS x70000/y90000 crop. Input files are read-only. Intensities
 outside `.h5.norm.json` bounds are clipped; without a sidecar the range is
 0–255. `--check` reports clipping on a center sample, not the whole volume.
 
@@ -248,8 +260,14 @@ A separate penalty discourages discontinuities in the correction across token bo
 True 4 nm isotropic inputs can instead be degraded to any of the seven coarser
 acquisitions and supervised directly.
 
-Native-grid MAE, PSNR and SSIM measure recovery after synthetic degradation.
-They cannot establish 4 nm axial resolving power from 30–40 nm sections.
+For reconstruction, average the model's prediction back onto the acquisition
+grid, lift the difference from the observed samples onto the 4 nm grid and
+add it to the prediction. This preserves within-cell detail on aligned grids
+until clipping. Clipping and uint8 rounding can leave residual error.
+In the synthetic test, only the **degraded** samples before interpolation
+are used for correction. The undegraded native image is the scoring target.
+Native-grid MAE, PSNR and SSIM cannot establish 4 nm axial resolving power
+from 30–40 nm sections.
 
 ## Tiled reconstruction
 
@@ -259,17 +277,21 @@ conda activate voxel
 CUDA_VISIBLE_DEVICES="0" \
 PYTHONPATH="$(pwd)" \
 python -m voxeldit2.inference data/SNEMI3D/AC3_cc_inputs.h5 outputs/AC3_4nm.h5 \
-  --checkpoint outputs/cpt/last.pt --steps 1
+  --checkpoint outputs/cpt/best.pt --steps 1
 ```
 
-For files without pitch metadata, supply `--spacing Z Y X` in nm. Standalone
-inference defaults to one step; use `--steps 35` to match the default validation
-sampler. The checkpoint selects the tile size. With H/16 and AR, 480³ tiles
-advance 384 voxels with a 48-voxel margin per side; 240³ tiles advance 192
-with a 24-voxel margin. The full output shape follows the source extent.
+For files without pitch metadata, supply `--spacing Z Y X` in nm. Without
+`--checkpoint`, inference prefers `outputs/cpt/best.pt` and falls back to
+`outputs/cpt/last.pt`. For a nondefault validation sampler, pass the same
+count to `--steps`. Export corrects the final estimate using the original
+normalized HDF5 samples. The checkpoint selects the tile size. With H/16
+and AR, 480³ tiles advance 384 voxels; 240³ tiles advance 192. Where possible,
+write boundaries move within the overlap to avoid splitting native cells.
+The full output shape follows the source extent.
 The new uint8 `main` dataset records output and input spacing, normalization
-bounds, [source registration](docs/DATASETS.md#reconstruction-coordinates) and
-completion. The final name appears only after the file closes;
+bounds, `diffusion_steps`, `measurement_consistency`,
+[source registration](docs/DATASETS.md#reconstruction-coordinates) and completion.
+The final name appears only after the file closes;
 existing destinations are never replaced. Use a filesystem supporting hard
 links and enough space for uncompressed chunks and a safety margin (over
 500 GiB for a full MICrONS stack).

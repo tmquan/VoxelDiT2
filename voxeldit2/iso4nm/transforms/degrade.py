@@ -29,10 +29,16 @@ def degraded_spacing(spacing, rng, training):
     return tuple(coarse)
 
 
-def observation(raw, spacing, observed, side, generator=None):
+def coarse_observation(raw, spacing, observed, side, generator=None):
+    """The measurements available to the reconstructor, before interpolation."""
     coarse = resample(raw, spacing, observed, native_shape(side, observed))
     if generator is not None:
         sigma = torch.rand(len(raw), 1, 1, 1, 1, device=raw.device, generator=generator) * 0.03
         noise = torch.randn(coarse.shape, device=raw.device, generator=generator)
         coarse = (coarse + sigma * noise).clamp(0, 1)
+    return coarse
+
+
+def observation(raw, spacing, observed, side, generator=None):
+    coarse = coarse_observation(raw, spacing, observed, side, generator)
     return resample(coarse, observed, FINE, (side,) * 3)

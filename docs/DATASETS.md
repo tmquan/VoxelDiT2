@@ -8,7 +8,8 @@ Each group is a subdirectory under `data_root`. Only raw images are used:
 - `SNEMI3D/` (30, 6, 6 nm): train on the large contrast-corrected Kasthuri
   crop, excluding any crop touching sections `[1049, 1305)`. Validate on
   AC3 and AC4 contrast-corrected images.
-- `CREMI3D/` (40, 4, 4 nm): train on A, B and padded A+, B+; validate on C.
+- `CREMI3D/` (40, 4, 4 nm): train on A, B and padded A+, B+; validate on C
+  and padded C+.
 - `MICRONS/` (40, 8, 8 nm): train on eleven listed volumes; hold out
   `x70000_y90000` for validation.
 

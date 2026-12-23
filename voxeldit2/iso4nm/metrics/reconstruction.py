@@ -1,13 +1,28 @@
-"""Compare the trilinear baseline and prediction on fully measured native cells."""
+"""Compare reconstructions on fully measured native cells."""
 
-from ..transforms import measured
+from ..transforms import FINE, match_measurements, measured, resample
+
+VALIDATION_KEYS = tuple(
+    f"{method}/{metric}"
+    for method in ("trilinear", "backprojection", "model", "corrected")
+    for metric in ("mae", "psnr", "ssim")
+) + ("native_input/mae", "native_input/corrected_mae")
 
 
-def reconstruction_metrics(x1, pred, raw, spacing):
+def backprojection(x1, samples, spacing):
+    """Model-free control: three smooth residual updates, then the same final correction."""
+    estimate = x1
+    for _ in range(3):
+        error = samples - resample(estimate, FINE, spacing, samples.shape[-3:])
+        estimate = (estimate + resample(error, spacing, FINE, x1.shape[-3:])).clamp_(0, 1)
+    return match_measurements(estimate, samples, spacing)
+
+
+def reconstruction_metrics(candidates, raw, spacing):
     from torchmetrics.functional.image import structural_similarity_index_measure
 
     metrics = {}
-    for tag, volume in (("trilinear", x1), ("model", pred)):
+    for tag, volume in candidates.items():
         y, target = measured(volume, raw, spacing)
         err = y - target
         metrics[f"{tag}/mae"] = err.abs().mean()

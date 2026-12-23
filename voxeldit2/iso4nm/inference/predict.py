@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 from contextlib import contextmanager
-from itertools import product
+from itertools import pairwise, product
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -17,11 +17,12 @@ from tqdm import tqdm
 
 from ..datasets import intensity_range, raw_spacing
 from ..models import predict_clean, validate_crop
-from ..transforms import FINE, resample
+from ..transforms import FINE, match_measurements, resample
 
 
 @torch.no_grad()
 def reconstruct(model, x1, spacing, steps=1):
+    """Return the unprojected estimate. Consistency needs the original coarse samples."""
     if steps < 1:
         raise ValueError("At least one reconstruction step required")
     state = x1
@@ -43,6 +44,34 @@ def tile_layout(side, patch, ar):
         )
     stride = period * max(1, min((side - 1) // period, round(0.75 * side / period)))
     return stride, (side - stride) // 2
+
+
+def _tile_axis(size, cells, pitch, fine, side, stride, halo):
+    # Keep model origins patch-aligned. Move only the write cuts inside the overlap
+    # so a measured cell is not corrected independently by two different tiles.
+    cuts = [0]
+    slack = min(halo, (stride - 1) // 2)
+    for boundary in range(stride, size, stride):
+        overlap = range(boundary - slack, min(boundary + slack + 1, size))
+        shared = (i for i in overlap if (i * fine) % pitch == 0)
+        cuts.append(min(shared, key=lambda i: abs(i - boundary), default=boundary))
+    cuts.append(size)
+
+    for i, (lo, hi) in enumerate(pairwise(cuts)):
+        start = i * stride - halo
+        # Read neighbours for interpolation, but project only onto cells in this core.
+        first = max(0, math.floor(start * fine / pitch) - 1)
+        stop = min(cells, math.ceil((start + side) * fine / pitch) + 1)
+        left = math.floor(lo * fine / pitch)
+        right = min(cells, math.ceil(hi * fine / pitch))
+        yield (
+            slice(first, stop),
+            start * fine - first * pitch,
+            slice(lo - start, hi - start),
+            slice(left - first, right - first),
+            left * pitch - lo * fine,
+            slice(lo, hi),
+        )
 
 
 def _registration(raw, result, spacing):
@@ -137,25 +166,21 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
         with _output(destination, shape) as result:
             _registration(raw, result, spacing)
             result.attrs["normalization_bounds"] = (lo, hi)
-            ranges = [range(0, n, stride) for n in shape]
-            for corner in tqdm(product(*ranges), total=math.prod(map(len, ranges)), unit="tile"):
-                src, dst, keep, offset = [], [], [], []
-                for j, n, m, s, h in zip(corner, shape, raw.shape, spacing, FINE, strict=True):
-                    # Include interpolation neighbours and preserve the global subvoxel phase.
-                    start = (j - halo) * h
-                    first = max(0, math.floor(start / s) - 1)
-                    stop = min(m, math.ceil((start + side * h) / s) + 1)
-                    src.append(slice(first, stop))
-                    offset.append(start - first * s)
-                    size = min(stride, n - j)
-                    dst.append(slice(j, j + size))
-                    keep.append(slice(halo, halo + size))
-                data = torch.as_tensor(raw[tuple(src)], device=device, dtype=torch.float32)
+            result.attrs["diffusion_steps"] = steps
+            result.attrs["measurement_consistency"] = True
+            axes = [
+                list(_tile_axis(n, m, s, h, side, stride, halo))
+                for n, m, s, h in zip(shape, raw.shape, spacing, FINE, strict=True)
+            ]
+            for region in tqdm(product(*axes), total=math.prod(map(len, axes)), unit="tile"):
+                src, offset, keep, samples, origin, dst = zip(*region, strict=True)
+                data = torch.as_tensor(raw[src], device=device, dtype=torch.float32)
                 data = ((data - lo) / (hi - lo)).clamp(0, 1)
                 x1 = resample(data, spacing, FINE, (side,) * 3, offset)
                 tile = rearrange(x1, "z y x -> 1 1 z y x")
                 prediction = reconstruct(model, tile, spacing, steps)
-                core = rearrange(prediction, "1 1 z y x -> z y x")[tuple(keep)]
+                core = rearrange(prediction, "1 1 z y x -> z y x")[keep]
+                core = match_measurements(core, data[samples], spacing, origin)
                 if not torch.isfinite(core).all():
-                    raise FloatingPointError(f"Non-finite prediction at {corner}")
-                result[tuple(dst)] = (core * (hi - lo) + lo).round().byte().cpu().numpy()
+                    raise FloatingPointError(f"Non-finite prediction at {dst}")
+                result[dst] = (core * (hi - lo) + lo).round().byte().cpu().numpy()

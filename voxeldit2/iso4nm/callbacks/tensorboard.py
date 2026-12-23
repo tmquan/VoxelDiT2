@@ -47,7 +47,7 @@ def capture_panel(raw, spacing, observed, x1, pred, *, state=None, t=None, steps
         rows.append(("Model input", f"x(t)  /  t = {t[0].item():.3f}", _midplanes(state, side)))
         method = "x0 estimate  /  one pass"
     else:
-        method = f"Final  /  {steps} Euler step{'s' if steps != 1 else ''}"
+        method = f"Corrected  /  {steps} Euler step{'s' if steps != 1 else ''}"
     rows.append(("Denoised output", method, _midplanes(pred, side)))
     rows.append(("Measured EM", f"Native  /  {pitch(spacing)}", _midplanes(raw, side, spacing)))
     return rows
@@ -86,8 +86,8 @@ def log_panel(writer, step, stage, name, rows, *, sample_step):
         "The model sees x(t), not x1 unless t = 1. The output is its single clean estimate "
         "before the optimizer update. Axes reflect training augmentation."
         if stage == "train"
-        else "The model starts at x1. The final output is the reconstruction scored against "
-        "the measured EM, not the separate native-input consistency check."
+        else "The model starts at x1. The denoised output is corrected once using only the "
+        "degraded measurements. The measured EM is the scoring target, not a correction input."
     )
     writer.add_text(
         f"{prefix}/legend",

@@ -32,14 +32,16 @@ def _averages(m, a, n, b, start, device):
     return weights / weights.sum(1, keepdim=True)
 
 
-@lru_cache(maxsize=16)
-def _fractional_lift(side, fine, cells, pitch):
-    # Start with overlap interpolation and correct only fully measured rows.
-    # Forcing the last partial cell to match its entire bin can amplify the edge.
-    weights = _averages(side, fine, cells, pitch, 0, "cpu")
+@lru_cache(maxsize=32)
+@torch.inference_mode(False)
+def _fractional_lift(side, fine, cells, pitch, start):
+    # Do not force a partial edge cell to explain its entire native measurement.
+    weights = _averages(side, fine, cells, pitch, start, "cpu")
     prior = weights.T / weights.sum(0)[:, None]
-    a = weights[: math.floor(side * fine / pitch)]
-    residual = torch.eye(cells, dtype=a.dtype, device=a.device)[: len(a)] - a @ prior
+    left = start + pitch * torch.arange(cells, dtype=weights.dtype, device="cpu")
+    full = (left >= 0) & (left + pitch <= side * fine)
+    a = weights[full]
+    residual = torch.eye(cells, dtype=a.dtype, device=a.device)[full] - a @ prior
     return prior + a.T @ torch.linalg.solve(a @ a.T, residual)
 
 
@@ -51,20 +53,26 @@ def clean_lift(raw, spacing, side):
     """
     if raw.shape[-3:] != native_shape(side, spacing):
         raise ValueError("Native crop must cover the requested fine grid")
+    return _lift(raw, spacing, (side,) * 3, (0, 0, 0))
+
+
+def _lift(raw, spacing, shape, offset):
     x = raw
     repeats = []
-    for axis, (pitch, fine) in enumerate(zip(spacing, FINE, strict=True), -3):
-        if pitch % fine == 0:
+    axes = zip(spacing, FINE, shape, offset, strict=True)
+    for axis, (pitch, fine, side, start) in enumerate(axes, -3):
+        if start == 0 and pitch % fine == 0:
             repeats.append(min(side, int(pitch / fine)))
         else:
-            lift = _fractional_lift(side, fine, x.size(axis), pitch).to(x)
+            lift = _fractional_lift(side, fine, x.size(axis), pitch, start).to(x)
             x = F.linear(x.movedim(axis, -1), lift).movedim(-1, axis)
             repeats.append(1)
     # Lift fractional axes first so integer replication needs just one allocation.
     dz, dy, dx = repeats
     if max(repeats) > 1:
         x = repeat(x, "... z y x -> ... (z dz) (y dy) (x dx)", dz=dz, dy=dy, dx=dx)
-    return x[..., :side, :side, :side]
+    depth, height, width = shape
+    return x[..., :depth, :height, :width]
 
 
 def resample(x, src, dst, shape, offset=(0, 0, 0)):
@@ -102,3 +110,27 @@ def resample(x, src, dst, shape, offset=(0, 0, 0)):
 def measured(pred, raw, spacing):
     d, h, w = native_shape(pred.size(-1), spacing, cover=False)
     return resample(pred, FINE, spacing, (d, h, w)), raw[..., :d, :h, :w]
+
+
+def match_measurements(pred, samples, spacing, offset=(0, 0, 0)):
+    """Correct only the observed cell averages, then bound the displayed intensities.
+
+    ``offset`` is the first measured cell edge relative to the fine region, in nm.
+    Clipping can leave a small residual at saturated or fractional cells.
+    """
+    if pred.shape[:-3] != samples.shape[:-3]:
+        raise ValueError("Prediction and measurements must have matching batch and channel axes")
+    axes = zip(pred.shape[-3:], samples.shape[-3:], FINE, spacing, offset, strict=True)
+    for side, cells, fine, pitch, start in axes:
+        stop = start + cells * pitch
+        # The final fine cell may extend past the acquisition by less than one voxel.
+        if not (
+            pitch >= fine
+            and -pitch < start <= 0
+            and (side - 1) * fine < stop
+            and stop - pitch < side * fine
+        ):
+            raise ValueError("Measurements must span the fine region without extra cells")
+    projected = resample(pred, FINE, spacing, samples.shape[-3:], offset)
+    correction = _lift(samples - projected, spacing, pred.shape[-3:], offset)
+    return (pred + correction).clamp(0, 1)

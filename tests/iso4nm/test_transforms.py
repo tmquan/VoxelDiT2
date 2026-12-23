@@ -1,3 +1,5 @@
+import math
+
 import h5py
 import numpy as np
 import pytest
@@ -9,6 +11,7 @@ from voxeldit2.iso4nm.losses import seam_loss
 from voxeldit2.iso4nm.transforms import (
     FINE,
     clean_lift,
+    match_measurements,
     measured,
     native_shape,
     observation,
@@ -88,6 +91,33 @@ def test_clean_lift_recovers_every_fully_observed_cell(pitch):
     torch.testing.assert_close(measured_endpoint, target, atol=1e-6, rtol=1e-6)
     constant = clean_lift(torch.full_like(raw, 0.4), pitch, side)
     torch.testing.assert_close(constant, torch.full_like(endpoint, 0.4))
+
+
+@pytest.mark.parametrize(
+    "pitch,offset",
+    [((40, 8, 8), (0, 0, 0)), ((30, 6, 6), (0, 0, 0)), ((30, 6, 6), (-6, -2, -4))],
+)
+def test_projection_recovers_cell_averages_in_rectangular_tile_cores(pitch, offset):
+    shape = (31, 18, 21)
+    axes = list(zip(shape, pitch, offset, strict=True))
+    cells = [math.ceil((4 * n - start) / s) for n, s, start in axes]
+    full = tuple(slice(int(start < 0), math.floor((4 * n - start) / s)) for n, s, start in axes)
+    samples = 0.5 + 0.05 * torch.rand(*cells)
+    pred = 0.4 + 0.05 * torch.rand(*shape)
+    corrected = match_measurements(pred, samples, pitch, offset)
+    projected = resample(corrected, FINE, pitch, cells, offset)
+    torch.testing.assert_close(projected[full], samples[full], atol=1e-6, rtol=1e-6)
+
+
+def test_projection_preserves_within_bin_detail_and_clips_saturated_voxels():
+    pred = torch.tensor([[[0.2, 0.4, 0.9, 0.7, 0.0, 1.0]]])
+    samples = torch.tensor([[[0.5, 0.6, 0.8]]])
+    corrected = match_measurements(pred, samples, (4, 4, 8))
+    torch.testing.assert_close(corrected, torch.tensor([[[0.4, 0.6, 0.7, 0.5, 0.3, 1.0]]]))
+    with pytest.raises(ValueError, match="matching batch"):
+        match_measurements(pred[None], samples, (4, 4, 8))
+    with pytest.raises(ValueError, match="span"):
+        match_measurements(pred, samples[..., :-1], (4, 4, 8))
 
 
 def test_unmeasured_detail_is_not_used_as_a_label():

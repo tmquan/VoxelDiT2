@@ -25,7 +25,7 @@ def load_config(path, overrides):
             explicit_scratch = value == "null"
     config = OmegaConf.load(path)
     config.setdefault("num_sanity_val_steps", 2)
-    config.setdefault("val_diffusion_steps", 35)
+    config.setdefault("val_diffusion_steps", 1)
     OmegaConf.set_struct(config, True)
     cli = OmegaConf.from_dotlist(overrides)
     cfg = OmegaConf.to_container(OmegaConf.merge(config, cli), resolve=True)

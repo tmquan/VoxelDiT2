@@ -23,9 +23,15 @@ from ..callbacks import capture_panel, log_panel, log_training, log_validation
 from ..datasets import Crops
 from ..inference import reconstruct
 from ..losses import flow_loss
-from ..metrics import reconstruction_metrics
+from ..metrics import VALIDATION_KEYS, backprojection, reconstruction_metrics
 from ..models import VoxelDiT2, load_pixeldit2
-from ..transforms import FINE, measured, observation, resample
+from ..transforms import (
+    FINE,
+    coarse_observation,
+    match_measurements,
+    measured,
+    resample,
+)
 
 
 def average(values):
@@ -42,6 +48,12 @@ def _require_finite(tensors, device, what):
         dist.all_reduce(ok, op=dist.ReduceOp.MIN)
     if not ok.item():
         raise FloatingPointError(f"Non-finite {what}; previous checkpoint left intact")
+
+
+def _save_checkpoint(path, state):
+    temp = path.with_suffix(".pt.tmp")
+    torch.save(state, temp)
+    temp.replace(path)
 
 
 def _learning_rate(step, peak, warmup, schedule_steps):
@@ -97,7 +109,7 @@ def train(cfg, device, rank, world, resume):
                 saved = OmegaConf.load(previous) if previous.is_file() else None
                 if OmegaConf.is_dict(saved):
                     saved.setdefault("num_sanity_val_steps", cfg["num_sanity_val_steps"])
-                if saved != cfg:
+                if saved != cfg or (out / "best.pt").exists():
                     raise FileExistsError(f"Unrelated files in {out}; use a new output=...")
                 print("No completed checkpoint; restarting from step 1.", flush=True)
         if resume:
@@ -156,6 +168,9 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             "val": list(self.val_set.manifest.items()),
         }
         self.last = last
+        self.best = last.with_name("best.pt")
+        self.best_mae = math.inf
+        self.validation_maes = []
         self.writer = None
         self.train_panels = {}
         # Rich redirects print() during live updates. Keep redirected stdout plain for cpt.log.
@@ -186,6 +201,17 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             if self.start >= cfg["steps"]:
                 raise ValueError(f"Already at step {self.start}; increase steps=... to continue")
             self.optimizer_state = state.get("optimizer")
+            # A validation-only save can be newer than the latest optimizer checkpoint.
+            if rank == 0 and self.best.exists():
+                best = torch.load(self.best, weights_only=True, mmap=True, map_location="cpu")
+                keys = ("model", "crop", "seed", "datasets", "val_diffusion_steps")
+                if best.get("manifest") != self.manifest or any(
+                    cfg[key] != best["config"][key] for key in keys
+                ):
+                    raise ValueError(f"Incompatible validation checkpoint: {self.best}")
+                self.best_mae = best["mean_corrected_mae"]
+                if not math.isfinite(self.best_mae) or self.best_mae < 0:
+                    raise ValueError(f"Invalid validation MAE in {self.best}")
         self.cfg = cfg
         self.model = VoxelDiT2(**cfg["model"])
         if resume:
@@ -296,37 +322,52 @@ class VoxelDiT2CPTModule(pl.LightningModule):
     def validation_step(self, batch, batch_idx):
         dataset, step = self.val_set, self.step
         diffusion_steps = self.cfg["val_diffusion_steps"]
+        sampler = f"{diffusion_steps} Euler step{'s' if diffusion_steps != 1 else ''} + correction"
         name = dataset.groups[batch][0]
         indices = dataset.validation_indices(batch)
         if self.trainer.sanity_checking:
             # A Lightning batch here represents a dataset group. Probe one view per rank.
             indices = indices[: self.trainer.world_size]
             if self.trainer.is_global_zero:
-                self.report(f"Sanity check: {name}, {diffusion_steps} diffusion steps per volume")
+                self.report(f"Sanity check: {name}, {sampler}")
         elif self.writer and batch_idx == 0:
-            self.report(f"step={step} validation: {diffusion_steps} diffusion steps per volume")
-        scores = torch.zeros(len(indices), 7, device=self.device)
+            self.report(f"step={step} validation: {sampler}")
+        scores = torch.zeros(len(indices), len(VALIDATION_KEYS), device=self.device)
         for view in range(self.global_rank, len(indices), self.trainer.world_size):
             _, raw, spacing, observed = dataset[indices[view]]
             raw = raw.to(self.device)
-            x1 = observation(raw, spacing, observed, dataset.side)
+            # Only the degraded samples are available to either reconstruction method.
+            samples = coarse_observation(raw, spacing, observed, dataset.side)
+            x1 = resample(samples, observed, FINE, (dataset.side,) * 3)
             pred = reconstruct(self.model, x1, observed, steps=diffusion_steps)
-            metrics = reconstruction_metrics(x1, pred, raw, spacing)
+            corrected = match_measurements(pred, samples, observed)
+            metrics = reconstruction_metrics(
+                {
+                    "trilinear": x1,
+                    "backprojection": backprojection(x1, samples, observed),
+                    "model": pred,
+                    "corrected": corrected,
+                },
+                raw,
+                spacing,
+            )
             # Also exercise export conditions: no synthetic degradation or forward noise.
             native_input = resample(raw, spacing, FINE, (dataset.side,) * 3)
-            y, target = measured(
-                reconstruct(self.model, native_input, spacing, steps=diffusion_steps), raw, spacing
-            )
+            native = reconstruct(self.model, native_input, spacing, steps=diffusion_steps)
+            y, target = measured(native, raw, spacing)
             metrics["native_input/mae"] = (y - target).abs().mean()
-            scores[view] = torch.stack(list(metrics.values()))
+            y, target = measured(match_measurements(native, raw, spacing), raw, spacing)
+            metrics["native_input/corrected_mae"] = (y - target).abs().mean()
+            scores[view] = torch.stack([metrics[key] for key in VALIDATION_KEYS])
             if view == 0 and self.writer:
-                panel = capture_panel(raw, spacing, observed, x1, pred, steps=diffusion_steps)
+                panel = capture_panel(raw, spacing, observed, x1, corrected, steps=diffusion_steps)
         if dist.is_initialized():
             dist.all_reduce(scores)
         if not torch.isfinite(scores).all():
             raise FloatingPointError(f"Non-finite validation metrics for {name} at step {step}")
         if self.writer:
-            row = dict(zip(metrics, scores.mean(0).tolist(), strict=True))
+            row = dict(zip(VALIDATION_KEYS, scores.mean(0).tolist(), strict=True))
+            self.validation_maes.append(row["corrected/mae"])
             log_validation(self.writer, step, name, row, panel)
             self.report(
                 f"step={step} {name} native " + " ".join(f"{k}={v:.4f}" for k, v in row.items())
@@ -341,9 +382,8 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             for name, (sample_step, panel) in self.train_panels.items():
                 log_panel(self.writer, self.step, "train", name, panel, sample_step=sample_step)
             self.train_panels.clear()
-            self.writer.flush()
         # Never publish an interval's last step before validation succeeds.
-        self._save_if_due()
+        self._save_if_due(validated=True)
 
     def _check_training_state(self, optimizer, step):
         moments = (
@@ -358,29 +398,42 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             f"training state at step {step}",
         )
 
-    def _save_if_due(self):
+    def _save_if_due(self, *, validated=False):
         step = self.step
-        if step not in (1, self.cfg["steps"]) and step % self.cfg["save_every"]:
+        save_last = step in (1, self.cfg["steps"]) or step % self.cfg["save_every"] == 0
+        if not save_last and not validated:
             return
+        # All ranks check the state, even if only rank zero knows the previous best.
         optimizer = self.optimizers(use_pl_optimizer=False)
         self._check_training_state(optimizer, step)
         if self.writer:
-            temp = self.last.with_suffix(".pt.tmp")
-            self.report(f"Saving {self.last} at step {step}...")
-            torch.save(
-                {
-                    "step": step,
-                    "schedule_steps": self.schedule_steps,
-                    "world": self.trainer.world_size,
-                    "config": self.cfg,
-                    "manifest": self.manifest,
-                    "model": self.model.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                },
-                temp,
-            )
-            temp.replace(self.last)
+            snapshot = {
+                "step": step,
+                "config": self.cfg,
+                "manifest": self.manifest,
+                "model": self.model.state_dict(),
+            }
+            if save_last:
+                self.report(f"Saving {self.last} at step {step}...")
+                _save_checkpoint(
+                    self.last,
+                    {
+                        **snapshot,
+                        "schedule_steps": self.schedule_steps,
+                        "world": self.trainer.world_size,
+                        "optimizer": optimizer.state_dict(),
+                    },
+                )
+                self.report(f"Saved {self.last} at step {step}")
+            if validated:
+                mae = sum(self.validation_maes) / len(self.validation_maes)
+                self.validation_maes.clear()
+                self.writer.add_scalar("val/mean_corrected_mae", mae, step)
+                self.report(f"step={step} mean_corrected_mae={mae:.6f}")
+                if mae < self.best_mae:
+                    _save_checkpoint(self.best, {**snapshot, "mean_corrected_mae": mae})
+                    self.best_mae = mae
+                    self.report(f"New best: {self.best} at step {step}")
             self.writer.flush()
-            self.report(f"Saved {self.last} at step {step}")
         if self.trainer.world_size > 1:
             dist.barrier()

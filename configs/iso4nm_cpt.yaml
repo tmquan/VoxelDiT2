@@ -68,5 +68,5 @@ warmup: 1000
 log_every: 10
 eval_every: 500
 num_sanity_val_steps: 2  # validation groups checked before the first optimizer step
-val_diffusion_steps: 35  # reverse Euler steps per validation volume
+val_diffusion_steps: 1  # reverse Euler steps before a single measurement correction
 save_every: 1000

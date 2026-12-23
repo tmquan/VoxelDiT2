@@ -1,3 +1,4 @@
+import math
 from types import SimpleNamespace
 
 import h5py
@@ -12,6 +13,7 @@ from voxeldit2.iso4nm.inference.predict import tile_layout
 from voxeldit2.iso4nm.transforms import (
     FINE,
     clean_lift,
+    match_measurements,
     measured,
     native_shape,
     observation,
@@ -85,10 +87,31 @@ def test_inference_rejects_unsupported_checkpoint_grid_before_loading_model(tmp_
         inference.main()
 
 
-def test_overlap_save_preserves_phase_and_protects_files(tmp_path, tiny_grids):
+def test_inference_prefers_best_but_accepts_last_and_explicit_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    run = tmp_path / "outputs" / "cpt"
+    run.mkdir(parents=True)
+    args = ["inference", "input.h5", "out.h5"]
+    monkeypatch.setattr("sys.argv", args)
+
+    def record(path, **kwargs):
+        raise FileNotFoundError(path.name)
+
+    monkeypatch.setattr(torch, "load", record)
+    with pytest.raises(FileNotFoundError, match="last.pt"):
+        inference.main()
+    (run / "best.pt").touch()
+    with pytest.raises(FileNotFoundError, match="best.pt"):
+        inference.main()
+    args.extend(["--checkpoint", "chosen.pt"])
+    with pytest.raises(FileNotFoundError, match="chosen.pt"):
+        inference.main()
+
+
+@pytest.mark.parametrize("spacing", [(30, 6, 6), (40, 4, 4), (40, 8, 8)])
+def test_overlap_save_preserves_phase_and_protects_files(tmp_path, tiny_grids, spacing):
     src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
-    spacing = (30, 6, 6)
-    data = np.random.default_rng(9).integers(0, 256, (5, 19, 25), dtype=np.uint8)
+    data = np.random.default_rng(9).integers(0, 256, (7, 35, 41), dtype=np.uint8)
     with h5py.File(src, "w") as f:
         raw = f.create_dataset("main", data=data)
         raw.attrs["resolution_zyx_nm"] = spacing
@@ -99,15 +122,21 @@ def test_overlap_save_preserves_phase_and_protects_files(tmp_path, tiny_grids):
             raw_spacing(raw)
         raw.attrs["complete"] = True
     model = VoxelDiT2(8, 32, 1, 4)
-    predict_volume(model, src, dst, 32)
-    expected = resample(torch.from_numpy(data).float(), spacing, FINE, (38, 29, 38))
+    predict_volume(model, src, dst, 48)
+    # A zero-residual model must match a single untiled correction, including the tails.
+    samples = torch.from_numpy(data).float() / 255
+    shape = tuple(math.ceil(n * s / 4) for n, s in zip(data.shape, spacing, strict=True))
+    interpolated = resample(samples, spacing, FINE, shape)
+    expected = match_measurements(interpolated, samples, spacing) * 255
     with h5py.File(dst, "r") as f:
         assert f["main"].attrs["complete"]
+        assert f["main"].attrs["diffusion_steps"] == 1
+        assert f["main"].attrs["measurement_consistency"]
         assert tuple(f["main"].attrs["resolution_zyx_nm"]) == FINE
         assert tuple(f["main"].attrs["normalization_bounds"]) == (0, 255)
         np.testing.assert_allclose(f["main"][:], expected.numpy(), atol=0.501)
     with pytest.raises(FileExistsError):
-        predict_volume(model, src, dst, 32)
+        predict_volume(model, src, dst, 48)
 
 
 @pytest.mark.parametrize("encode", [str, np.bytes_], ids=["text", "fixed-bytes"])
@@ -170,12 +199,13 @@ def test_nonzero_patch_bias_keeps_phase_between_tiles(tmp_path, tiny_grids):
         model.out.bias.copy_(torch.tensor([0.0, 0.1, 0.0, -0.1]).repeat(16))
     src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
     with h5py.File(src, "w") as f:
-        f["main"] = np.full((10, 10, 48), 128, np.uint8)
-    predict_volume(model, src, dst, 24, FINE)
+        f["main"] = np.full((10, 10, 12), 128, np.uint8)
+    predict_volume(model, src, dst, 24, (4, 4, 16))
     with h5py.File(dst, "r") as f:
         line = f["main"][0, 0]
         assert np.ptp(line) > 0
         np.testing.assert_array_equal(line[:16], line[16:32])
+        np.testing.assert_allclose(line.reshape(-1, 4).mean(1), 128, atol=0.5)
 
 
 @pytest.mark.parametrize("batch, channels", [(1, 2), (2, 1)])

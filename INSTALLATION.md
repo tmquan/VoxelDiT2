@@ -51,6 +51,7 @@ checks the transformer weights strictly. It never downloads a model.
 `init=null` explicitly requests random weights for a new run. `--resume` loads
 the full training state from `<output>/last.pt` (default: `outputs/cpt/last.pt`).
 It starts a new run only when the output directory is missing or empty.
+`<output>/best.pt` holds inference weights selected by validation, not optimizer state.
 See [checkpoint recovery](README.md#checkpoints-and-resume) for interrupted saves.
 
 ## 3. Verify before launching
@@ -62,7 +63,7 @@ python -m voxeldit2.train --check
 python -m voxeldit2.train --check data_root=/path/to/data init=/path/to/model.ckpt
 ```
 
-The default check should report 16 training and 4 validation volumes. It
+The default check should report 16 training and 5 validation volumes. It
 checks weight shapes, volume headers, file identity across splits and
 normalization. It uses the training crop filter on each source and reads
 the same 24 validation crops as the default run. It reports visible CUDA
@@ -70,9 +71,9 @@ devices without starting a GPU step or writing a checkpoint.
 Training also runs a [Lightning sanity check](README.md#automatic-sanity-check)
 before the first optimizer update, including on resume.
 
-For a short end-to-end check, use a fresh output directory and one diffusion
-step per validation volume instead of the [full CPT default of 35](README.md):
+For a short end-to-end check, use a fresh output directory. This uses the
+[CPT default](README.md) of one reverse step and a final measurement correction:
 
 ```bash
-PYTHONPATH="$(pwd)" python scripts/train.py steps=2 val_diffusion_steps=1 output=outputs/check
+PYTHONPATH="$(pwd)" python scripts/train.py steps=2 output=outputs/check
 ```
