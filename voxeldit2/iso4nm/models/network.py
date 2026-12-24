@@ -14,8 +14,7 @@ from .layers import Block, head_width, rotary_grid
 
 def predict_clean(model, state, t, spacing):
     """Use the same bounded clean estimate for the loss and every reverse step."""
-    with torch.autocast(state.device.type, dtype=torch.bfloat16, enabled=state.is_cuda):
-        estimate = model(state, t, spacing)
+    estimate = model(state, t, spacing)
     if estimate.shape != state.shape:
         raise ValueError(f"Prediction shape {estimate.shape} must match the input {state.shape}")
     # Do not turn numerical failures into apparently valid black or white voxels.
@@ -24,9 +23,11 @@ def predict_clean(model, state, t, spacing):
 
 def validate_crop(side, patch, ar):
     validate_grid(side)
+    if patch < 1:
+        raise ValueError("Patch size must be positive")
     # Only the fine grid must tile exactly; pooling still needs whole groups of four.
     multiple = math.lcm(patch, 4) if ar else patch
-    if patch < 1 or side % multiple:
+    if side % multiple:
         raise ValueError(f"crop must be divisible by {multiple}")
 
 

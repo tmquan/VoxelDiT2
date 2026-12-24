@@ -6,7 +6,7 @@
 - **Spacing:** physical distance between voxel centers, written as Z, Y, X in
   the configuration and HDF5 attributes.
 - **CPT:** continued pretraining from existing weights on unlabeled raw images.
-  `init=null` instead trains from scratch.
+  Use `--model.init=null` on a fresh `fit` to train from scratch.
 - **AR:** coarse-to-fine refinement. The same transformer passes a correction
   from the 16 nm grid to 8 nm and then 4 nm.
 - **Native consistency:** error after projecting a prediction back to the

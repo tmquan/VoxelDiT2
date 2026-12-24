@@ -1,3 +1,3 @@
-from .cpt import train
+from .cpt import MONITOR, VoxelDiT2CPTModule
 
-__all__ = ["train"]
+__all__ = ["MONITOR", "VoxelDiT2CPTModule"]

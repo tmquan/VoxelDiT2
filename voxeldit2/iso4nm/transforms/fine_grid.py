@@ -16,14 +16,28 @@ def validate_grid(side):
         raise ValueError(f"Isotropic crop must be 240 or 480 voxels per side, got {side}")
 
 
+def grid_position(length, pitch):
+    """Snap only roundoff at a shared cell edge, e.g. 100 × 4.4 nm / 4 nm."""
+    position = length / pitch
+    edge = round(position)
+    return float(edge) if abs(position - edge) <= 4 * math.ulp(position) else position
+
+
+def grid_shape(shape, src, dst, *, cover=True):
+    rounding = math.ceil if cover else math.floor
+    return tuple(rounding(grid_position(n * a, b)) for n, a, b in zip(shape, src, dst, strict=True))
+
+
 def native_shape(side, spacing, *, cover=True):
     """Read intersecting cells; supervise only cells fully inside the fine cube."""
-    rounding = math.ceil if cover else math.floor
-    return tuple(rounding(side * h / s) for h, s in zip(FINE, spacing, strict=True))
+    return grid_shape((side,) * 3, FINE, spacing, cover=cover)
 
 
 def _averages(m, a, n, b, start, device):
     """Rows of the physical fine-to-coarse measurement operator."""
+    # Ordered positive-width cells overlap iff the first and last do; no GPU sync needed.
+    if start <= -b or n - 1 >= grid_position(m * a - start, b):
+        raise ValueError("Measurement cell has no overlap with the source grid")
     # Compute edges in the same precision for the lift and the forward projection.
     right = a * torch.arange(1, m + 1, device=device, dtype=torch.float64)
     left = start + b * torch.arange(n, device=device, dtype=torch.float64)[:, None]
@@ -37,9 +51,12 @@ def _averages(m, a, n, b, start, device):
 def _fractional_lift(side, fine, cells, pitch, start):
     # Do not force a partial edge cell to explain its entire native measurement.
     weights = _averages(side, fine, cells, pitch, start, "cpu")
-    prior = weights.T / weights.sum(0)[:, None]
-    left = start + pitch * torch.arange(cells, dtype=weights.dtype, device="cpu")
-    full = (left >= 0) & (left + pitch <= side * fine)
+    coverage = weights.sum(0)
+    if not (coverage > 0).all():
+        raise ValueError("Fine cell has no overlap with the measurements")
+    prior = weights.T / coverage[:, None]
+    first = max(0, math.ceil(grid_position(-start, pitch)))
+    full = slice(first, math.floor(grid_position(side * fine - start, pitch)))
     a = weights[full]
     residual = torch.eye(cells, dtype=a.dtype, device=a.device)[full] - a @ prior
     return prior + a.T @ torch.linalg.solve(a @ a.T, residual)
@@ -56,6 +73,12 @@ def clean_lift(raw, spacing, side):
     return _lift(raw, spacing, (side,) * 3, (0, 0, 0))
 
 
+def _apply_axis(x, weights, axis):
+    # The measurement and its inverse must use the same weights under Lightning AMP.
+    with torch.autocast(x.device.type, enabled=False):
+        return F.linear(x.movedim(axis, -1), weights).movedim(-1, axis)
+
+
 def _lift(raw, spacing, shape, offset):
     x = raw
     repeats = []
@@ -65,7 +88,7 @@ def _lift(raw, spacing, shape, offset):
             repeats.append(min(side, int(pitch / fine)))
         else:
             lift = _fractional_lift(side, fine, x.size(axis), pitch, start).to(x)
-            x = F.linear(x.movedim(axis, -1), lift).movedim(-1, axis)
+            x = _apply_axis(x, lift, axis)
             repeats.append(1)
     # Lift fractional axes first so integer replication needs just one allocation.
     dz, dy, dx = repeats
@@ -103,7 +126,7 @@ def resample(x, src, dst, shape, offset=(0, 0, 0)):
             left = start + b * torch.arange(n, device=x.device, dtype=torch.float64)[:, None]
             centre = ((left + b / 2) / a - 0.5).clamp(0, m - 1)
             weights = (1 - (centre - i).abs()).clamp_min(0).to(x.dtype)
-        x = F.linear(x.movedim(axis, -1), weights).movedim(-1, axis)
+        x = _apply_axis(x, weights, axis)
     return x
 
 
@@ -123,6 +146,13 @@ def target_validity(raw, valid):
     """Exclude black native targets even when the section detector missed a narrow gap."""
     keep = raw > 0
     return keep if valid is None else keep & valid
+
+
+def ssim_windows(valid):
+    """Reject every 3³ window touching a hole, including reflected border windows."""
+    if min(valid.shape[-3:]) < 2:
+        raise ValueError("A reflected SSIM window needs two native cells per axis")
+    return F.max_pool3d((~valid).float(), 3, stride=1, padding=1) == 0
 
 
 def valid_mean(values, valid):
@@ -154,13 +184,12 @@ def match_measurements(pred, samples, spacing, offset=(0, 0, 0), *, valid=None):
         raise ValueError("Prediction and measurements must have matching batch and channel axes")
     axes = zip(pred.shape[-3:], samples.shape[-3:], FINE, spacing, offset, strict=True)
     for side, cells, fine, pitch, start in axes:
-        stop = start + cells * pitch
         # The final fine cell may extend past the acquisition by less than one voxel.
         if not (
             pitch >= fine
             and -pitch < start <= 0
-            and (side - 1) * fine < stop
-            and stop - pitch < side * fine
+            and side - 1 < grid_position(start + cells * pitch, fine)
+            and cells - 1 < grid_position(side * fine - start, pitch)
         ):
             raise ValueError("Measurements must span the fine region without extra cells")
     error = measurement_error(pred, samples, spacing, valid, offset)

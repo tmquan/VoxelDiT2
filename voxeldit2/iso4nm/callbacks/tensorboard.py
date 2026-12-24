@@ -1,68 +1,16 @@
-"""Rank-zero TensorBoard summaries for continued pretraining."""
+"""Compact sample panels and interval summaries for Lightning."""
+
+import sys
+import time
+from collections import Counter
+from functools import partial
 
 import numpy as np
-import torch
-from einops import rearrange
+import pytorch_lightning as pl
 from PIL import Image, ImageDraw, ImageFont
+from pytorch_lightning.loggers import TensorBoardLogger
 
-from ..transforms import FINE
-
-
-def log_training(writer, step, values, lr, rotation_mae):
-    tags = ("loss", "native_mae", "seam", "section_dropout_fraction", "invalid_fraction")
-    for tag, value in zip(tags, values, strict=True):
-        writer.add_scalar(f"train/{tag}", value, step)
-    if rotation_mae is not None:
-        writer.add_scalar("train/rotation_mae", rotation_mae, step)
-    writer.add_scalar("train/lr", lr, step)
-
-
-def _midplanes(batch, side, spacing=FINE):
-    """Copy only the first crop's XY, XZ and YZ planes, never the full volume."""
-    volume = rearrange(batch[:1], "1 1 z y x -> z y x")
-    mid = side // 2
-    if tuple(spacing) == FINE:
-        planes = [volume[mid], volume[:, mid], volume[:, :, mid]]
-    else:
-        # Select the measured cell containing each 4 nm centre, including fractional pitches.
-        centres = torch.arange(side, device=volume.device, dtype=torch.float64) + 0.5
-        z, y, x = ((centres * h / pitch).long() for h, pitch in zip(FINE, spacing, strict=True))
-        planes = [
-            volume[z[mid], y[:, None], x],
-            volume[z[:, None], y[mid], x],
-            volume[z[:, None], y, x[mid]],
-        ]
-    strip = rearrange(planes, "view h w -> h (view w)")
-    return strip.clamp(0, 1).mul_(255).round_().byte().cpu()
-
-
-@torch.no_grad()
-def capture_panel(
-    raw, spacing, observed, x1, pred, *, state=None, t=None, steps=None, valid=None, dropped=-1
-):
-    """Snapshot the tensors used for this forward pass as compact CPU image rows."""
-    side = x1.size(-1)
-
-    def pitch(values):
-        return " x ".join(f"{s:g}" for s in values) + " nm"
-
-    source = "Noisy observation" if state is not None else "Degraded input"
-    if dropped >= 0:
-        axis = "ZYX"[spacing.index(max(spacing))]
-        source = f"Synthetic gap {axis}={dropped}"
-    rows = [(source, f"x1  /  {pitch(observed)}", _midplanes(x1, side))]
-    if state is not None:
-        rows.append(("Model input", f"x(t)  /  t = {t[0].item():.3f}", _midplanes(state, side)))
-        method = "x0 estimate  /  one pass"
-    else:
-        method = f"Corrected  /  {steps} Euler step{'s' if steps != 1 else ''}"
-    rows.append(("Denoised output", method, _midplanes(pred, side)))
-    rows.append(("Measured EM", f"Native  /  {pitch(spacing)}", _midplanes(raw, side, spacing)))
-    if valid is not None and not valid[0].all():
-        rows.append(
-            ("Valid targets", "Black = excluded", _midplanes(valid[:1].float(), side, spacing))
-        )
-    return rows
+from ..metrics import MONITOR, VALIDATION_KEYS
 
 
 def log_panel(writer, step, stage, name, rows, *, sample_step):
@@ -113,7 +61,146 @@ def log_panel(writer, step, stage, name, rows, *, sample_step):
     )
 
 
-def log_validation(writer, step, name, row, panel):
-    for tag, value in row.items():
-        writer.add_scalar(f"val/{name}/{tag}", value, step)
-    log_panel(writer, step, "val", name, panel, sample_step=step)
+class CPTLogging(pl.Callback):
+    """Report named Lightning metrics and render detached previews on rank zero."""
+
+    def __init__(self, logger=None):
+        self.logger = logger
+        self.report = partial(print, file=None if sys.stdout.isatty() else sys.stdout, flush=True)
+        self.train_panels = {}
+        self.sums = {}
+
+    def on_train_start(self, trainer, pl_module):
+        self.first = trainer.global_step + 1
+        self.clock = time.monotonic()
+        self.counts = Counter()
+        self.sums.clear()
+        if trainer.is_global_zero:
+            if trainer.ckpt_path:
+                self.report(f"Resuming {trainer.ckpt_path} at step {trainer.global_step}")
+            self.report(
+                f"VoxelDiT2 CPT | {sum(p.numel() for p in pl_module.parameters()):,} parameters | "
+                f"{pl_module.hparams.crop}³ | {trainer.world_size} ranks × "
+                f"{trainer.datamodule.hparams.batch_size} crops | {trainer.default_root_dir}"
+            )
+
+    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+        # Attaching earlier creates events even if sanity or checkpoint restoration fails.
+        if trainer.global_step + 1 != self.first or trainer.loggers or self.logger is False:
+            return
+        if self.logger is None or self.logger is True:
+            trainer.logger = TensorBoardLogger(
+                trainer.default_root_dir,
+                name="",
+                version="",
+                default_hp_metric=False,
+                purge_step=self.first if trainer.ckpt_path else None,
+            )
+        else:
+            trainer.loggers = self.logger if isinstance(self.logger, list) else [self.logger]
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if not trainer.is_global_zero:
+            return
+        step = trainer.global_step
+        if outputs["preview"] is not None:
+            self.train_panels[batch.name] = step, outputs["preview"]
+        metrics = trainer.callback_metrics
+        for key in outputs["metrics"]:
+            self.sums[key] = self.sums.get(key, 0) + metrics[key]
+            self.counts[key] += 1
+        self.lr = metrics["train/lr"]
+        if (
+            step == self.first
+            or step % trainer.log_every_n_steps == 0
+            or trainer.is_last_batch
+            or step == trainer.max_steps
+        ):
+            self._flush(trainer)
+
+    def _flush(self, trainer):
+        if not self.sums:
+            return
+        row = {key: float(total / self.counts[key]) for key, total in self.sums.items()}
+        row["train/lr"] = float(self.lr)
+        for logger in trainer.loggers:
+            logger.log_metrics(row, step=trainer.global_step)
+            logger.save()
+        elapsed = (time.monotonic() - self.clock) / self.counts["train/loss"]
+        self.report(
+            f"step={trainer.global_step}/{trainer.max_steps} loss={row['train/loss']:.6f} "
+            f"native_mae={row['train/native_mae']:.5f} lr={self.lr:.3g} {elapsed:.2f}s/step"
+        )
+        self.clock = time.monotonic()
+        self.sums.clear()
+        self.counts.clear()
+
+    def on_save_checkpoint(self, trainer, pl_module, checkpoint):
+        # Commit the current window, including sparse probes, before publishing any full save.
+        if trainer.is_global_zero:
+            self._flush(trainer)
+
+    def on_train_end(self, trainer, pl_module):
+        if trainer.is_global_zero:
+            self._flush(trainer)
+
+    def on_validation_batch_start(self, trainer, pl_module, batch, batch_idx, dataloader_idx=0):
+        if not trainer.is_global_zero:
+            return
+        steps = pl_module.hparams.val_diffusion_steps
+        sampler = f"{steps} Euler step{'s' if steps != 1 else ''} + correction"
+        if trainer.sanity_checking:
+            self.report(f"Sanity check: {batch[0]}, {sampler}")
+            return
+        if batch_idx == 0:
+            self.validation_label = (
+                f"step={trainer.global_step}"
+                if trainer.state.fn == "fit"
+                else f"checkpoint={trainer.ckpt_path}"
+            )
+            self.report(f"{self.validation_label} validation: {sampler}")
+
+    def on_validation_batch_end(
+        self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0
+    ):
+        if trainer.sanity_checking or not trainer.is_global_zero:
+            return
+        for logger in trainer.loggers:
+            if isinstance(logger, TensorBoardLogger) and outputs["preview"] is not None:
+                log_panel(
+                    logger.experiment,
+                    trainer.global_step,
+                    "val",
+                    batch[0],
+                    outputs["preview"],
+                    sample_step=trainer.global_step,
+                )
+
+    def on_validation_end(self, trainer, pl_module):
+        if not trainer.sanity_checking and trainer.is_global_zero:
+            metrics = trainer.callback_metrics
+            for name, *_ in trainer.datamodule.val_set.groups:
+                prefix = f"val/{name}/"
+                if prefix + "corrected/mae" in metrics:
+                    values = " ".join(f"{k}={metrics[prefix + k]:.4f}" for k in VALIDATION_KEYS)
+                    self.report(f"{self.validation_label} {name} native {values}")
+            mae = metrics[MONITOR]
+            self.report(f"{self.validation_label} mean_corrected_mae={mae:.6f}")
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        if not trainer.is_global_zero:
+            return
+        for logger in trainer.loggers:
+            if not isinstance(logger, TensorBoardLogger):
+                continue
+            for name, (sample_step, panel) in self.train_panels.items():
+                log_panel(
+                    logger.experiment,
+                    trainer.global_step,
+                    "train",
+                    name,
+                    panel,
+                    sample_step=sample_step,
+                )
+            logger.save()
+        self.train_panels.clear()

@@ -44,12 +44,26 @@ def observation(raw, spacing, observed, side, generator=None):
     return resample(coarse, observed, FINE, (side,) * 3)
 
 
+def _shared_axis(axes, batch):
+    """Only a per-crop quarter-turn involving the acquisition axis can split a batch."""
+    if isinstance(axes, int):
+        return axes
+    if len(axes) != batch:
+        raise ValueError("Expected one section axis per crop")
+    return axes[0] if len(set(axes)) == 1 else None
+
+
 def fill_sections(samples, valid, axis=0):
     """Seed holes from adjacent valid sections, never turning estimates into measurements."""
     if valid is None:
         return samples
-    x = samples.movedim(axis - 3, 0)
-    mask = valid.movedim(axis - 3, 0)
+    shared = _shared_axis(axis, len(samples))
+    if shared is None:
+        return torch.stack(
+            [fill_sections(x, mask, a) for x, mask, a in zip(samples, valid, axis, strict=True)]
+        )
+    x = samples.movedim(shared - 3, 0)
+    mask = valid.movedim(shared - 3, 0)
     known = x.masked_fill(~mask, 0)
     total = torch.zeros_like(x)
     count = torch.zeros_like(x)
@@ -59,27 +73,34 @@ def fill_sections(samples, valid, axis=0):
     count[:-1] += mask[1:]
     # A long gap with neither neighbour available has no trusted intensity.
     fill = torch.where(count > 0, total / count.clamp_min(1), 0.5)
-    return torch.where(mask, x, fill).movedim(0, axis - 3)
+    return torch.where(mask, x, fill).movedim(0, shared - 3)
 
 
-def observed_samples(raw, spacing, observed, side, valid, generator=None):
+def observed_samples(raw, spacing, observed, side, valid, generator=None, *, section_axes=0):
     """Fill missing bins on the observation grid, without using hidden native detail."""
     samples = coarse_observation(raw, spacing, observed, side, generator)
     mask = grid_validity(valid, spacing, observed, samples.shape[-3:])
-    axis = spacing.index(max(spacing))
-    return fill_sections(samples, mask, axis), mask
+    return fill_sections(samples, mask, section_axes), mask
 
 
 def drop_sections(samples, valid, axis, probability, generator):
     """Remove one intact interior observation per selected crop. Return -1 if none was dropped."""
-    planes = samples.movedim(axis - 3, 1)
-    batch, depth = planes.shape[:2]
-    device = samples.device
-    if not probability or depth < 3:
+    batch, device = len(samples), samples.device
+    shared = _shared_axis(axis, batch)
+    if not probability or (shared is not None and samples.size(shared - 3) < 3):
         return samples, torch.full((batch,), -1, device=device, dtype=torch.long)
+    if shared is None:
+        results = []
+        for i, a in enumerate(axis):
+            mask = None if valid is None else valid[i : i + 1]
+            results.append(drop_sections(samples[i : i + 1], mask, a, probability, generator))
+        filled, indices = zip(*results, strict=True)
+        return torch.cat(filled), torch.cat(indices)
+    planes = samples.movedim(shared - 3, 1)
+    depth = planes.size(1)
     choice = torch.rand(batch, depth - 2, device=device, generator=generator)
     if valid is not None:
-        clean = valid.movedim(axis - 3, 1).flatten(2).all(-1)
+        clean = valid.movedim(shared - 3, 1).flatten(2).all(-1)
         choice.masked_fill_(~(clean[:, :-2] & clean[:, 1:-1] & clean[:, 2:]), -1)
     score, index = choice.max(1)
     index += 1
@@ -89,4 +110,4 @@ def drop_sections(samples, valid, axis, probability, generator):
     # resample() can return an alias of the target on an unchanged grid.
     result = planes.clone()
     result[rows, index] = torch.where(selected[:, None, None, None], fill, planes[rows, index])
-    return result.movedim(1, axis - 3), index.masked_fill(~selected, -1)
+    return result.movedim(1, shared - 3), index.masked_fill(~selected, -1)

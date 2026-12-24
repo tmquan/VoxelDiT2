@@ -4,6 +4,9 @@ Run these commands from the directory containing `configs/`, `voxeldit2/`
 and [requirements.txt](requirements.txt). No editable install is needed.
 The tested platform is Linux x86-64, Python 3.15.3 and PyTorch 2.15.0+cu134.
 For training, use a CUDA 13.4 compatible driver and GPUs with BF16 support.
+The full 480³, batch-2 configuration was tested on GPUs with 248 GiB each.
+Distributed training splits batches, not the memory needed for each crop.
+For smaller GPUs, try `--model.checkpointing=true`, `--data.batch_size=1` or `--model.crop=240`.
 The output filesystem must support file locking and hard links.
 
 ## 1. Install the runtime
@@ -11,7 +14,7 @@ The output filesystem must support file locking and hard links.
 Skip `conda create` if `voxel` already exists. Install the CUDA build separately
 so the CUDA wheel index does not select versions of unrelated packages.
 For an existing environment, rerun the requirements install to pick up
-PyTorch Lightning and Rich for the terminal progress bars.
+`jsonargparse[signatures]`, required by LightningCLI, and Rich for progress bars.
 Building `h5py` from source needs HDF5, a C compiler and `pkg-config`.
 
 ```bash
@@ -43,15 +46,16 @@ For another collection, make a local YAML with the appropriate spacing and
 disjoint training and validation files. See [data conventions](docs/DATASETS.md).
 
 For continued pretraining, supply a licensed PixelDiT2-H/16 EMA checkpoint at
-`weights/pixeldit2_h16_in256_ep600.ckpt` or pass `init=/path/to/model.ckpt`.
+`weights/pixeldit2_h16_in256_ep600.ckpt` or pass `--model.init=/path/to/model.ckpt`.
 The loader expects a PyTorch `state_dict` with `ema_denoiser.*` tensors.
 It adapts the RGB input and output weights to grayscale voxel patches and
 checks the transformer weights strictly. It never downloads a model.
 
-`init=null` explicitly requests random weights for a new run. `--resume` loads
-the full training state from `<output>/last.pt` (default: `outputs/cpt/last.pt`).
-It starts a new run only when the output directory is missing or empty.
-`<output>/best.pt` holds inference weights selected by validation, not optimizer state.
+`--model.init=null` explicitly requests random weights for a new fit.
+New fits require a missing or empty `--trainer.default_root_dir` (default
+`outputs/cpt_lightning`). Resume with `fit --ckpt_path outputs/cpt_lightning/last.ckpt`
+and the original configuration. `best.ckpt` holds weights selected by validation,
+not optimizer state. Existing `.pt` files are only for explicit inference.
 See [checkpoint recovery](README.md#checkpoints-and-resume) for interrupted saves.
 
 ## 3. Verify before launching
@@ -59,8 +63,9 @@ See [checkpoint recovery](README.md#checkpoints-and-resume) for interrupted save
 Run one of these checks. Use the same overrides when launching training.
 
 ```bash
-python -m voxeldit2.train --check
-python -m voxeldit2.train --check data_root=/path/to/data init=/path/to/model.ckpt
+python -m voxeldit2.train fit -c configs/iso4nm_cpt.yaml --check
+python -m voxeldit2.train fit -c configs/iso4nm_cpt.yaml --check \
+  --data.data_root=/path/to/data --model.init=/path/to/model.ckpt
 ```
 
 The default check should report 16 training and 5 validation volumes. It
@@ -71,9 +76,5 @@ devices without starting a GPU step or writing a checkpoint.
 Training also runs a [Lightning sanity check](README.md#automatic-sanity-check)
 before the first optimizer update, including on resume.
 
-For a short end-to-end check, use a fresh output directory. This uses the
-[CPT default](README.md) of one reverse step and a final measurement correction:
-
-```bash
-PYTHONPATH="$(pwd)" python scripts/train.py steps=2 output=outputs/check
-```
+Use the [two-step smoke test](README.md#smoke-test) to exercise training,
+validation, logging and checkpointing together in a fresh directory.

@@ -13,6 +13,7 @@ from voxeldit2.iso4nm.inference.predict import tile_layout
 from voxeldit2.iso4nm.transforms import (
     FINE,
     clean_lift,
+    grid_shape,
     match_measurements,
     measured,
     native_shape,
@@ -89,23 +90,57 @@ def test_inference_rejects_unsupported_checkpoint_grid_before_loading_model(tmp_
 
 def test_inference_prefers_best_but_accepts_last_and_explicit_checkpoints(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    run = tmp_path / "outputs" / "cpt"
+    run = tmp_path / "outputs" / "cpt_lightning"
     run.mkdir(parents=True)
     args = ["inference", "input.h5", "out.h5"]
     monkeypatch.setattr("sys.argv", args)
 
-    def record(path, **kwargs):
+    def record(path):
         raise FileNotFoundError(path.name)
 
-    monkeypatch.setattr(torch, "load", record)
-    with pytest.raises(FileNotFoundError, match="last.pt"):
+    monkeypatch.setattr(inference, "load_model", record)
+    with pytest.raises(FileNotFoundError, match="last.ckpt"):
         inference.main()
-    (run / "best.pt").touch()
-    with pytest.raises(FileNotFoundError, match="best.pt"):
+    (run / "best.ckpt").touch()
+    with pytest.raises(FileNotFoundError, match="best.ckpt"):
         inference.main()
     args.extend(["--checkpoint", "chosen.pt"])
     with pytest.raises(FileNotFoundError, match="chosen.pt"):
         inference.main()
+
+
+def test_explicit_legacy_inference_is_read_only(tmp_path, tiny_grids):
+    config = {"patch": 4, "width": 16, "depth": 1, "heads": 2, "ar": True}
+    path = tmp_path / "best.pt"
+    old = VoxelDiT2(**config)
+    torch.save({"config": {"model": config, "crop": 16}, "model": old.state_dict()}, path)
+    before = path.read_bytes()
+    model, crop = inference.load_model(path)
+    assert crop == 16 and path.read_bytes() == before
+    torch.testing.assert_close(model.state_dict(), old.state_dict())
+
+
+def test_decimal_pitch_preserves_exact_boundaries_in_tiles_and_registration(tmp_path, tiny_grids):
+    src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
+    spacing = (4.4, 4, 4)
+    with h5py.File(src, "w") as f:
+        data = f.create_dataset("main", data=np.full((100, 8, 8), 128, dtype=np.uint8))
+        data.attrs["cropped_region_offset_zyx"] = (10, 0, 0)
+        data.attrs["cropped_region_shape_zyx"] = (90, 8, 8)
+    predict_volume(VoxelDiT2(4, 16, 1, 2), src, dst, 32, spacing)
+    with h5py.File(dst, "r") as f:
+        output = f["main"]
+        assert output.shape == (110, 8, 8)
+        assert tuple(output.attrs["cropped_region_offset_zyx"]) == (11, 0, 0)
+        assert tuple(output.attrs["cropped_region_shape_zyx"]) == (99, 8, 8)
+        np.testing.assert_array_equal(output[:], 128)
+    assert native_shape(110, spacing, cover=False) == (100, 110, 110)
+    assert grid_shape((100, 8, 8), (4.400001, 4, 4), FINE) == (111, 8, 8)
+
+
+def test_physical_average_rejects_cells_without_coverage():
+    with pytest.raises(ValueError, match="no overlap"):
+        resample(torch.ones(4, 4, 4), FINE, (8, 4, 4), (3, 4, 4))
 
 
 @pytest.mark.parametrize("spacing", [(30, 6, 6), (40, 4, 4), (40, 8, 8)])

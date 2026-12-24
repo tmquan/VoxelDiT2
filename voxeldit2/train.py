@@ -1,139 +1,208 @@
-"""Continued pretraining: python -m voxeldit2.train or torchrun -m voxeldit2.train."""
+"""LightningCLI entry point for continued pretraining and held-out validation."""
 
-import argparse
 import math
-import os
+import sys
+from pathlib import Path
 
-import h5py
-import numpy as np
 import torch
-import torch.distributed as dist
-from omegaconf import OmegaConf
+from pytorch_lightning import Trainer
+from pytorch_lightning.callbacks import ModelCheckpoint, RichProgressBar
+from pytorch_lightning.callbacks.progress import ProgressBar
+from pytorch_lightning.callbacks.progress.rich_progress import RichProgressBarTheme
+from pytorch_lightning.cli import LightningCLI
+from pytorch_lightning.plugins.io import CheckpointIO
 
-from .iso4nm.datasets import Crops
-from .iso4nm.models import VoxelDiT2, head_width, load_pixeldit2, validate_crop
-from .iso4nm.modules import train
-
-
-def load_config(path, overrides):
-    explicit_scratch = False
-    for item in overrides:
-        key, _, value = item.partition("=")
-        if not key.strip() or value.strip() in ("", "~"):
-            raise ValueError(f"Expected key=value, got {item!r}. Use init=null for scratch.")
-        if key == "init":
-            explicit_scratch = value == "null"
-    config = OmegaConf.load(path)
-    config.setdefault("num_sanity_val_steps", 2)
-    config.setdefault("val_diffusion_steps", 1)
-    config.setdefault("rotation_every", 4)
-    config.setdefault("rotation_weight", 0.01)
-    config.setdefault("section_dropout", 0.1)
-    OmegaConf.set_struct(config, True)
-    cli = OmegaConf.from_dotlist(overrides)
-    cfg = OmegaConf.to_container(OmegaConf.merge(config, cli), resolve=True)
-    # YAML treats a comment-only value such as init=#weights.ckpt as null.
-    if "init" in cli and cfg["init"] is None and not explicit_scratch:
-        raise ValueError("Expected a checkpoint path or explicit init=null for scratch training")
-    for key in (
-        "crop",
-        "steps",
-        "batch_size",
-        "log_every",
-        "eval_every",
-        "num_sanity_val_steps",
-        "val_diffusion_steps",
-        "rotation_every",
-        "save_every",
-        "workers",
-        "warmup",
-        "seed",
-    ):
-        minimum = 0 if key in ("workers", "warmup", "seed", "num_sanity_val_steps") else 1
-        if type(cfg[key]) is not int or cfg[key] < minimum:
-            raise ValueError(f"{key} must be an integer >= {minimum}")
-    if type(cfg["lr"]) not in (float, int) or not math.isfinite(cfg["lr"]) or cfg["lr"] <= 0:
-        raise ValueError("lr must be a finite positive number")
-    for key in ("section_dropout", "rotation_weight"):
-        if type(cfg[key]) not in (float, int) or not math.isfinite(cfg[key]) or cfg[key] < 0:
-            raise ValueError(f"{key} must be a finite nonnegative number")
-    if cfg["section_dropout"] > 1:
-        raise ValueError("section_dropout must be a probability in [0, 1]")
-    for key in ("data_root", "output", "init"):
-        if key == "init" and cfg[key] is None:
-            continue
-        if not isinstance(cfg[key], str) or not cfg[key].strip():
-            raise ValueError(f"{key} must be a nonempty path")
-    model = cfg["model"]
-    for key in ("patch", "width", "depth", "heads"):
-        if type(model[key]) is not int or model[key] < 1:
-            raise ValueError(f"model.{key} must be a positive integer")
-    for key in ("ar", "checkpointing"):
-        if type(model[key]) is not bool:
-            raise ValueError(f"model.{key} must be true or false")
-    head_width(model["width"], model["heads"])
-    validate_crop(cfg["crop"], model["patch"], model["ar"])
-    return cfg
+from .iso4nm.callbacks.checkpoint import (
+    AtomicCheckpointIO,
+    BestCheckpoint,
+    LastCheckpoint,
+    RunConfig,
+)
+from .iso4nm.callbacks.tensorboard import CPTLogging
+from .iso4nm.datasets import CPTDataModule
+from .iso4nm.models import load_pixeldit2
+from .iso4nm.modules import VoxelDiT2CPTModule
+from .iso4nm.modules.cpt import PRECISIONS
 
 
-def check_inputs(cfg):
-    """Check the actual configured files, without allocating model weights or writing a run."""
-    with torch.device("meta"):
-        model = VoxelDiT2(**cfg["model"])
-    if cfg["init"] is None:
+def check_inputs(model, data):
+    """Check shapes and real crops without constructing a Trainer or writing a run."""
+    if model.hparams.init is None:
         print("Initialization: scratch")
     else:
-        print(f"Local initializer: {load_pixeldit2(model, cfg['init'])}")
-    for training in (True, False):
-        data = Crops(cfg, training, with_mask=True)
-        print(f"{'Training' if training else 'Validation'}: {len(data.manifest)} volumes")
-        data.check_crops()
-        for name, entry in data.manifest.items():
-            z, y, x = (n // 2 for n in entry["shape"])
-            with h5py.File(data.root / name, "r") as f:
-                sample = f["main"][
-                    max(0, z - 1) : z + 1, max(0, y - 128) : y + 128, max(0, x - 128) : x + 128
-                ]
-            lo, hi = entry["bounds"]
-            clipped = np.count_nonzero((sample < lo) | (sample > hi))
-            print(
-                f"  {name}: {entry['spacing']} nm, range {lo:g}–{hi:g}, "
-                f"center sample clipped {clipped}/{sample.size}"
-            )
+        print(f"Local initializer: {load_pixeldit2(model.model, model.hparams.init)}")
+    data.check_inputs()
     print(f"CUDA devices: {torch.cuda.device_count()}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/iso4nm_cpt.yaml")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--resume",
-        action="store_true",
-        help="Resume from <output>/last.pt (default: outputs/cpt/last.pt). "
-        "Start a new run only if the output directory is missing or empty.",
+class CPTTrainer(Trainer):
+    def _run_sanity_check(self):
+        # shortcut: Lightning 2.6 skips restored sanity; drop this hook when upstream supports it.
+        loop = self.fit_loop.epoch_loop.val_loop
+        if not (self.ckpt_path and self.num_sanity_val_steps and loop.restarting):
+            return super()._run_sanity_check()
+        progress = loop.state_dict()
+        loop.restarting = False
+        try:
+            super()._run_sanity_check()
+        finally:
+            loop.load_state_dict(progress)
+
+
+class CPTCLI(LightningCLI):
+    @staticmethod
+    def subcommands():
+        commands = LightningCLI.subcommands()
+        return {name: commands[name] for name in ("fit", "validate")}
+
+    def add_arguments_to_parser(self, parser):
+        parser.link_arguments("seed_everything", "model.seed")
+        parser.link_arguments("seed_everything", "data.seed")
+        parser.link_arguments("model.crop", "data.crop")
+        parser.link_arguments("data.steps_per_epoch", "trainer.val_check_interval")
+        parser.add_argument("--save_every", type=int, default=1000)
+        parser.add_argument("--check", action="store_true", help="Check local inputs and exit")
+
+    def parse_arguments(self, parser, args):
+        super().parse_arguments(parser, args)
+        cfg = self.config[self.config.subcommand]
+        if cfg.model.init is None:
+            # YAML also parses "~" and comment-only strings as null. Never let a
+            # malformed path override turn a configured EMA run into a scratch run.
+            argv = sys.argv[1:] if args is None else args
+            if isinstance(argv, list):
+                for i, arg in enumerate(argv):
+                    key, sep, value = arg.partition("=")
+                    if key == "--model.init" and (value if sep else argv[i + 1]) != "null":
+                        raise ValueError("Use --model.init=null to explicitly request scratch")
+        # Let Trainer restore once, under the run lock. CLI would otherwise load the
+        # entire optimizer on every rank and overwrite requested model arguments.
+        self.restore_path = cfg.pop("ckpt_path", None)
+
+    def before_instantiate_classes(self):
+        cfg = self.config[self.subcommand]
+        cfg.ckpt_path = self.restore_path
+        trainer = cfg.trainer
+        if trainer.precision is None:
+            gpu = trainer.accelerator in ("auto", "gpu", "cuda") and torch.cuda.is_available()
+            trainer.precision = "bf16-mixed" if gpu else "32-true"
+        if trainer.precision not in PRECISIONS:
+            raise ValueError(f"CPT supports only {PRECISIONS}")
+        if not trainer.default_root_dir or not str(trainer.default_root_dir).strip():
+            raise ValueError("Set a nonempty --trainer.default_root_dir")
+        trainer.default_root_dir = str(Path(trainer.default_root_dir).expanduser())
+        if cfg.check and (self.subcommand != "fit" or cfg.ckpt_path is not None):
+            raise ValueError("Use fit --check without --ckpt_path")
+        if self.subcommand == "validate" and not cfg.ckpt_path:
+            raise ValueError("validate requires an explicit --ckpt_path to a native .ckpt")
+        if cfg.ckpt_path is not None:
+            path = Path(cfg.ckpt_path).expanduser()
+            if path.suffix != ".ckpt":
+                raise ValueError("Use an explicit native .ckpt path; .pt is inference-only")
+            if (
+                self.subcommand == "fit"
+                and path.resolve()
+                != (Path(trainer.default_root_dir).expanduser() / "last.ckpt").resolve()
+            ):
+                raise ValueError("Resume requires --ckpt_path <trainer.default_root_dir>/last.ckpt")
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            cfg.ckpt_path = str(path)
+        if self.subcommand == "fit":
+            if trainer.fast_dev_run and cfg.ckpt_path:
+                raise ValueError("Use a normal fit to resume from last.ckpt")
+            if trainer.max_steps < 1 or cfg.save_every < 1 or trainer.log_every_n_steps < 1:
+                raise ValueError("max_steps, save_every and log_every_n_steps must be positive")
+            if trainer.num_sanity_val_steps < 0:
+                raise ValueError("num_sanity_val_steps must be nonnegative")
+            if trainer.accumulate_grad_batches != 1 or trainer.overfit_batches:
+                raise ValueError("CPT requires one update per batch without overfit_batches")
+            if trainer.gradient_clip_algorithm not in (None, "norm") or (
+                trainer.gradient_clip_val is not None
+                and (not math.isfinite(trainer.gradient_clip_val) or trainer.gradient_clip_val < 0)
+            ):
+                raise ValueError("CPT requires nonnegative finite gradient norm clipping")
+            limits = trainer.limit_train_batches, trainer.limit_val_batches
+            if trainer.check_val_every_n_epoch is not None or any(
+                v is not None and not (isinstance(v, float) and v == 1.0) for v in limits
+            ):
+                raise ValueError("Set validation frequency using --data.steps_per_epoch")
+        if trainer.use_distributed_sampler:
+            raise ValueError("CPT shards its own views; set trainer.use_distributed_sampler=false")
+        if cfg.check:
+            with torch.device("meta"):
+                model = VoxelDiT2CPTModule(**cfg.model.as_dict())
+            check_inputs(model, CPTDataModule(**cfg.data.as_dict()))
+            raise SystemExit(0)
+
+    def instantiate_trainer(self, **kwargs):
+        cfg = self.config_init[self.subcommand]
+        callbacks = cfg.trainer.callbacks or []
+        if not isinstance(callbacks, list):
+            callbacks = [callbacks]
+        if cfg.trainer.enable_progress_bar is not False and not any(
+            isinstance(cb, ProgressBar) for cb in callbacks
+        ):
+            if sys.stdout.isatty() or sys.stderr.isatty():
+                callbacks.append(
+                    RichProgressBar(
+                        theme=RichProgressBarTheme(metrics_format=".6g"),
+                        console_kwargs={"stderr": not sys.stdout.isatty()},
+                    )
+                )
+            else:
+                kwargs["enable_progress_bar"] = False
+        if not cfg.trainer.fast_dev_run:
+            callbacks.append(CPTLogging(cfg.trainer.logger))
+        if (
+            self.subcommand == "fit"
+            and not cfg.trainer.fast_dev_run
+            and cfg.trainer.enable_checkpointing is not False
+        ):
+            root = Path(cfg.trainer.default_root_dir).resolve()
+            for cb in callbacks:
+                if (
+                    isinstance(cb, ModelCheckpoint)
+                    and cb.dirpath
+                    and Path(cb.dirpath).resolve() == root
+                    and (cb.save_last or cb.filename in ("last", "best"))
+                ):
+                    raise ValueError("CPT reserves last.ckpt and best.ckpt in the run directory")
+            callbacks.extend([BestCheckpoint(root), LastCheckpoint(cfg.save_every)])
+        else:
+            kwargs["enable_checkpointing"] = False
+        plugins = cfg.trainer.plugins or []
+        if not isinstance(plugins, list):
+            plugins = [plugins]
+        if any(isinstance(plugin, CheckpointIO) for plugin in plugins):
+            raise ValueError("CPT requires its atomic local CheckpointIO")
+        # CPTLogging attaches the requested loggers only after sanity and restore succeed.
+        return super().instantiate_trainer(
+            callbacks=callbacks, plugins=[*plugins, AtomicCheckpointIO()], logger=False, **kwargs
+        )
+
+
+def main(args=None):
+    return CPTCLI(
+        VoxelDiT2CPTModule,
+        CPTDataModule,
+        trainer_class=CPTTrainer,
+        args=args,
+        seed_everything_default=42,
+        auto_configure_optimizers=False,
+        load_from_checkpoint_support=False,
+        save_config_callback=RunConfig,
+        trainer_defaults={
+            "default_root_dir": "outputs/cpt_lightning",
+            "max_steps": 100000,
+            "log_every_n_steps": 10,
+            "num_sanity_val_steps": 2,
+            "gradient_clip_val": 1.0,
+            "check_val_every_n_epoch": None,
+            "reload_dataloaders_every_n_epochs": 1,
+            "use_distributed_sampler": False,
+        },
     )
-    mode.add_argument(
-        "--check", action="store_true", help="Verify local weights and data, then exit"
-    )
-    parser.add_argument("overrides", metavar="key=value", nargs="*")
-    args = parser.parse_args()
-    cfg = load_config(args.config, args.overrides)
-    if args.check:
-        check_inputs(cfg)
-        return
-    rank, world = int(os.getenv("RANK", 0)), int(os.getenv("WORLD_SIZE", 1))
-    device = torch.device("cpu")
-    if torch.cuda.is_available():
-        device = torch.device("cuda", int(os.getenv("LOCAL_RANK", 0)))
-        torch.cuda.set_device(device)
-    if world > 1:
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
-    try:
-        train(cfg, device, rank, world, args.resume)
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
 
 
 if __name__ == "__main__":

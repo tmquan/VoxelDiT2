@@ -1,3 +1,4 @@
-from .tensorboard import capture_panel, log_panel, log_training, log_validation
+from ..transforms.preview import capture_panel
+from .tensorboard import CPTLogging, log_panel
 
-__all__ = ["capture_panel", "log_panel", "log_training", "log_validation"]
+__all__ = ["CPTLogging", "capture_panel", "log_panel"]

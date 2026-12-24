@@ -57,19 +57,21 @@ def flow_loss(
     seed,
     *,
     valid=None,
+    section_axes=0,
     section_dropout=0.0,
     rotation_weight=0.0,
     rotation_plane=0,
     on_prediction=None,
 ):
     rng = torch.Generator(device=raw.device).manual_seed(seed)
-    axis = spacing.index(max(spacing))
-    samples, sample_mask = observed_samples(raw, spacing, observed, side, valid, rng)
+    samples, sample_mask = observed_samples(
+        raw, spacing, observed, side, valid, rng, section_axes=section_axes
+    )
     t = torch.rand(len(raw), device=raw.device, generator=rng).mul_(1.25).clamp_max_(1)
-    samples, dropped = drop_sections(samples, sample_mask, axis, section_dropout, rng)
+    samples, dropped = drop_sections(samples, sample_mask, section_axes, section_dropout, rng)
     x1 = resample(samples, observed, FINE, (side,) * 3)
     # This lift defines the path, never a fabricated high-resolution label.
-    x0 = clean_lift(fill_sections(raw, valid, axis), spacing, side)
+    x0 = clean_lift(fill_sections(raw, valid, section_axes), spacing, side)
     # A synthetic gap must not see its clean section through the straight-line path.
     t.masked_fill_(dropped >= 0, 1)
     state = torch.lerp(x0, x1, rearrange(t, "batch -> batch 1 1 1 1"))

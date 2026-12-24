@@ -2,8 +2,9 @@
 
 ## Inputs for continued pretraining
 
-The [training configuration](../configs/iso4nm_cpt.yaml) defines the split.
-Each group is a subdirectory under `data_root`. Only raw images are used:
+The `data.datasets` section of the [training configuration](../configs/iso4nm_cpt.yaml)
+defines the split. Each group is a subdirectory under `data.data_root`.
+Only raw images are used:
 
 - `SNEMI3D/` (30, 6, 6 nm): train on the large contrast-corrected Kasthuri
   crop, excluding any crop touching sections `[1049, 1305)`. Validate on
@@ -17,15 +18,15 @@ Each HDF5 file must contain a nonempty uint8 `main[Z,Y,X]` image. Spacings
 are in **ZYX** order. `resolution_zyx_nm` and `voxel_size_nm_zyx`, if present,
 must agree with the configuration. For `raw.h5`, an optional `raw.h5.norm.json`
 containing `{"min": 0, "max": 255}` sets the intensity range. Narrower ranges
-clip values outside the interval. `python -m voxeldit2.train --check` reports
-the number clipped in a small central sample of each volume.
+clip values outside the interval. `python -m voxeldit2.train fit -c configs/iso4nm_cpt.yaml --check`
+reports the number clipped in a small central sample of each volume.
 
 For custom file patterns each pattern must match. Exact validation paths are
 removed from training matches within a group. If two remaining paths point
 to the same file across splits, even through links or different dataset
 groups, setup fails. Keep the same raw files and sidecars throughout a run.
 Resume checks relative paths, shapes, spacings and intensity bounds, not file
-contents. Moving the whole collection to another `data_root` is supported.
+contents. Moving the whole collection to another `--data.data_root` is supported.
 
 `--check` probes every training file and the exact fixed validation crops.
 A crop needs more than 70% nonzero voxels and a raw standard deviation above
@@ -52,10 +53,15 @@ do not change this mask.
 
 Training retries a crop if more than 25% of any section or more than 5% of
 the crop is invalid. It tries up to 64 locations in the same source, always
-honoring the holdout. Validation keeps the original fixed views and 16-attempt
-tissue filter. Defects are excluded from supervision and scoring, not replaced
-with artificial targets. Model inputs use the mean of the available adjacent
-sections at a missing location, or neutral intensity 0.5 if neither is valid.
+honoring the holdout. Validation tries up to 16 deterministic locations and
+requires fully covered target cells with at least one valid 3 × 3 × 3 SSIM
+window. An empty target cannot score as perfect reconstruction.
+
+The loader carries the physical section axis and validity mask through the
+same permutations, quarter-turns and flips as the image. This also works when
+the pitches are equal. Defects are excluded from supervision and scoring,
+not replaced with artificial targets. Model inputs use the mean of the available
+adjacent sections at a missing location, or 0.5 if neither neighbour is valid.
 The HDF5 files and normalization sidecars are never modified.
 
 ## Reconstruction coordinates

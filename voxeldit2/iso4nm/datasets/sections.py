@@ -3,6 +3,8 @@
 import torch
 import torch.nn.functional as F
 
+from ..transforms import ssim_windows
+
 
 def section_validity(raw, low):
     """Return a ZYX validity mask, or None for a clean crop. Never threshold normalized EM."""
@@ -28,3 +30,13 @@ def severely_damaged(valid):
         return False
     coverage = valid.mean(axis=(1, 2))
     return coverage.min() < 0.75 or coverage.mean() < 0.95
+
+
+def scorable(raw, low, valid, covered):
+    """A valid SSIM window also guarantees nonempty MAE and PSNR support."""
+    z, y, x = covered
+    keep = raw[:z, :y, :x] > low
+    if valid is not None:
+        keep &= valid[:z, :y, :x]
+    # Most crops already have a valid reflected window at the first corner.
+    return keep[:2, :2, :2].all() or ssim_windows(torch.from_numpy(keep)[None, None]).any().item()

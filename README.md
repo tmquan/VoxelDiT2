@@ -10,10 +10,12 @@ dependencies, [data](docs/DATASETS.md) and initialization weights.
 
 The [iso4nm package](voxeldit2/iso4nm) contains:
 
-- `datasets/` and `transforms/`: lazy HDF5 crops, degradation and physical resampling.
+- `datasets/datamodule.py`: `CPTDataModule` owns split setup, manifests and distributed loaders.
+- `datasets/lazy.py` and `transforms/`: HDF5 crops, degradation and physical resampling.
 - `models/`: transformer layers, network and PixelDiT2 weight import.
-- `modules/cpt.py`, `losses/` and `metrics/`: distributed training, flow loss and native-grid evaluation.
-- `callbacks/tensorboard.py` and `inference/`: event logging, reverse flow and tiled prediction.
+- `modules/cpt.py`: `VoxelDiT2CPTModule` uses Lightning automatic optimization, `losses/` and `metrics/`.
+- `callbacks/`: native checkpoints, run safety and TensorBoard panels.
+- `inference/`: reverse flow and tiled prediction.
 
 The config stays in [configs/](configs), and [tests/iso4nm/](tests/iso4nm)
 mirrors the task. `from voxeldit2 import VoxelDiT2` remains the public model import.
@@ -45,8 +47,15 @@ initializer at `weights/pixeldit2_h16_in256_ep600.ckpt`. See
 ## Continued pretraining (CPT)
 
 For a persistent session, start `tmux new -s voxel-cpt` from the project root.
-The script takes a YAML path with `--config`. The examples use
-[iso4nm_cpt.yaml](configs/iso4nm_cpt.yaml).
+The [LightningCLI entry point](voxeldit2/train.py) takes `fit` or `validate`,
+then `-c`/`--config` and dotted overrides such as `--data.batch_size=2`.
+See [iso4nm_cpt.yaml](configs/iso4nm_cpt.yaml) for the `trainer`, `model` and
+`data` settings. `seed_everything` sets both seeds; `model.crop` sets both grids.
+Set `data.steps_per_epoch` to change both epoch length and validation frequency.
+Run `python scripts/train.py fit --help` for options.
+
+New fits start separately under `outputs/cpt_lightning/`. Old `.pt` files
+are **inference only**. Training does not migrate them or resume from them.
 
 ### Check inputs without starting training
 
@@ -56,7 +65,7 @@ conda activate voxel
 CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
 OMP_NUM_THREADS=2 \
 PYTHONPATH="$(pwd)" \
-python scripts/train.py --config configs/iso4nm_cpt.yaml --check
+python scripts/train.py fit -c configs/iso4nm_cpt.yaml --check
 ```
 
 The check validates the local weights, checks split membership, samples a
@@ -66,19 +75,20 @@ For the default run, confirm 16 training volumes, 5 validation volumes and
 
 ### Automatic sanity check
 
-On fresh starts and resumes, Lightning shows **Sanity Checking** before the
-first optimizer update. By default it checks the first two validation groups
-(`num_sanity_val_steps=2`): SNEMI3D and CREMI3D. Each worker runs one fixed
-crop per group through both reconstruction paths with `val_diffusion_steps`
+Fresh fits and resumes check the validation paths before the first optimizer
+update. By default Lightning checks the first two validation groups
+(`trainer.num_sanity_val_steps=2`): SNEMI3D and CREMI3D. Each worker runs one fixed
+crop per group through both reconstruction paths with `model.val_diffusion_steps`
 (default 1), plus a rotated native-input pass. This runs the model, unlike `--check`.
 
 Sanity checks do not advance the step, save checkpoints or log TensorBoard
 metrics. Scheduled validation still covers every group.
 
-### Optional smoke test: 1 GPU, 2 training steps
+### Smoke test
 
-This runs training, validation and checkpointing in a separate directory.
-Use a fresh `output` path if `outputs/check` already contains a checkpoint.
+This runs two updates on one GPU, forcing the rotation and eligible section
+dropout paths. Choose an empty `--trainer.default_root_dir` for each fresh
+fit. Do not extend this test into production: it has a two-step schedule.
 
 ```bash
 conda activate voxel
@@ -86,19 +96,19 @@ conda activate voxel
 CUDA_VISIBLE_DEVICES="0" \
 OMP_NUM_THREADS=2 \
 PYTHONPATH="$(pwd)" \
-python scripts/train.py --config configs/iso4nm_cpt.yaml \
-  steps=2 rotation_every=1 section_dropout=1 output=outputs/check
+python scripts/train.py fit -c configs/iso4nm_cpt.yaml \
+  --trainer.max_steps=2 --trainer.default_root_dir=outputs/check \
+  --model.rotation_every=1 --model.section_dropout=1
 ```
 
 ### Full CPT: 8 GPUs, 100,000 steps
 
-Use the same command to start or resume. `--resume` loads `outputs/cpt/last.pt`
-if present. A missing or empty output directory starts at step 1 with the
-configured initializer. A nonempty directory without a checkpoint stops the run.
+Start a fresh run with the local initializer. The output directory must be
+missing or empty. To continue a native run, use the [resume command](#checkpoints-and-resume).
 
 `torchrun` starts one worker per GPU. Rank zero shows PyTorch Lightning's
 `RichProgressBar` for training and validation. Keep stderr attached to the
-terminal: `>> cpt.log` appends plain status lines to the log and leaves the
+terminal: `>> cpt_lightning.log` appends plain status lines to the log and leaves the
 live display and errors in tmux. Omit the redirection to see both in tmux.
 
 ```bash
@@ -106,10 +116,10 @@ conda activate voxel
 
 CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-OMP_NUM_THREADS=2 \
+OMP_NUM_THREADS=32 \
 PYTHONPATH="$(pwd)" \
-torchrun --standalone --nproc-per-node=8 scripts/train.py \
-  --config configs/iso4nm_cpt.yaml --resume >> cpt.log
+torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
+  -c configs/iso4nm_cpt.yaml --trainer.devices=8 --trainer.strategy=ddp >> cpt_lightning.log
 ```
 
 The bar shows the absolute step, current rank-zero loss, native MAE and
@@ -118,109 +128,119 @@ the validation bar counts dataset groups. The log and TensorBoard retain
 the averages across workers. Redirecting both streams disables live updates.
 
 Detach without stopping training with `Ctrl-b d`; reattach with `tmux attach -t voxel-cpt`.
-For a single GPU, select `CUDA_VISIBLE_DEVICES="0"` and replace
-`torchrun --standalone --nproc-per-node=8` with `python`.
+For a single GPU, select `CUDA_VISIBLE_DEVICES="0"` and run
+`python scripts/train.py fit -c configs/iso4nm_cpt.yaml` (defaults to one device).
 
 The only supported isotropic crop sizes are **480³** (default) and **240³**.
-For the smaller grid, add `crop=240` to both the check and training commands
+For the smaller grid, add `--model.crop=240` to both the check and training commands
 before any redirection. Use a separate run directory for each grid, and
 resume with the original crop size.
 
 [Defaults](configs/iso4nm_cpt.yaml): local PixelDiT2-H/16 weights, 16³-voxel
-patches, BF16 mixed precision and 100,000 optimizer steps. Global batch size
-is `batch_size` times the number of GPUs (16 for 2 crops on each of 8 GPUs).
+patches and 100,000 optimizer steps. Lightning uses `bf16-mixed` on CUDA
+and `32-true` on CPU unless overridden. These are the supported
+`--trainer.precision` settings. Physical resampling and scoring stay in FP32.
+Global batch size is `data.batch_size` times the number of GPUs
+(16 for 2 crops on each of 8 GPUs).
 
 Scheduled validation runs every 500 training steps and at the end. Both validation
 and export default to **one reverse step and one measurement correction**.
-`val_diffusion_steps` controls the number of model passes per validation volume.
+`model.val_diffusion_steps` controls the number of model passes per validation volume.
 The correction runs only after the last pass. Neither changes the training
-length (`steps`), validation interval (`eval_every`) or training loss.
+length (`trainer.max_steps`), validation interval (`data.steps_per_epoch`) or training loss.
 
 Each diffusion step uses the same transformer to refine 120³ → 240³ → 480³
 (27,000 fine tokens) or 60³ → 120³ → 240³ (3,375 fine tokens). The 60³ and
 120³ intermediate grids are padded to 64³ and 128³ respectively, then
 trimmed back before upsampling.
-Use `model.ar=false output=outputs/single` for the single-scale baseline.
+Use `--model.ar=false --trainer.default_root_dir=outputs/single` for the single-scale baseline.
 Custom attention heads need at least 8 channels per head, divisible by 4,
 so the position encoding covers all three axes.
-For nondefault paths, append `data_root=/path/to/data init=/path/to/model.ckpt`
+For nondefault paths, append `--data.data_root=/path/to/data --model.init=/path/to/model.ckpt`
 to the check and each fresh training command before any redirection.
-Only the literal `init=null` override requests scratch training.
+Use `--model.init=null` to request scratch training.
 
 ### Checkpoints and resume
 
-- `last.pt` is for **resume**. The first step, every 1,000 steps and the final
-  step save model and optimizer state, step, original learning-rate schedule,
-  config, GPU count and resolved input manifest.
-- `best.pt` is for **inference**. After each complete validation, rank zero saves
-  the model if `val/mean_corrected_mae` improves, including between `last.pt`
-  saves. This is the equally weighted mean of the datasets' corrected MAEs on
-  synthetic degradation. Resume keeps the previous best, even if it is newer
-  than `last.pt`. Sanity checks and native-input consistency never select weights.
+- `last.ckpt` is for **resume**. Step 1, every `save_every` steps (default
+1,000) and the final step save Lightning loop, model, AdamW, scheduler and
+callback state, hyperparameters, world size and resolved input manifest.
+- `best.ckpt` is for **inference or validation**. After each complete validation,
+`ModelCheckpoint` saves weights if `val/mean_corrected_mae` improves, including between `last.ckpt`
+saves. This is the equally weighted mean of the datasets' corrected MAEs on
+synthetic degradation. Resume keeps the previous best, even if it is newer
+than `last.ckpt`. Sanity checks and native-input consistency never select weights.
 
-Both files live in `output` (default `outputs/cpt`). Allow about 35 GB for
+Both files live in `trainer.default_root_dir` (default `outputs/cpt_lightning`). Allow about 35 GB for
 checkpoints including temporary files, plus room for TensorBoard logs. Only one
 job can write a run directory at a time. Nonfinite loss, validation metrics,
 weights or optimizer state stop the workers before replacing good checkpoints.
 
-**Upgrading a running CPT job:** wait for a completed `last.pt` save, stop the
-old process, then rerun the full `--resume` command above. The model, AdamW and
-step continue. The first successful masked validation preserves the old
-`best.pt` as `best_unmasked.pt` before starting a new ranking. The two scores
-are not directly comparable; look for `val/protocol` in TensorBoard. After the
-upgrade, keep `section_dropout`, `rotation_weight` and `rotation_every` unchanged
-when resuming.
+Resume explicitly with the original directory, GPU count, data and settings:
 
-The first loss is printed **before** the first save. Wait for
-`Saved outputs/cpt/last.pt at step 1` in `cpt.log` before stopping. `last.pt.tmp` is
-not a checkpoint. If the first save was interrupted and the directory still
-contains the matching `config.yaml` but no `last.pt`, repeat the command
-**without** `--resume` to restart at step 1. This cannot overwrite `last.pt`.
+```bash
+conda activate voxel
 
-Resume with the original `output=...`, GPU count, data and training settings.
-The trainer rejects a different `val_diffusion_steps` to keep TensorBoard
-curves comparable. The original initializer is not needed to load a checkpoint.
-Use a new `output=...` for different settings. To resume an older 35-step
-run, pass `val_diffusion_steps=35`. Checkpoints from before configurable
-validation use the one-step default.
-Resume checks the data manifest and restores the AdamW history for every
-parameter before changing `config.yaml` or writing TensorBoard events. Missing
-moments or step counters that disagree with the checkpoint stop the run.
-Inference needs neither a manifest nor optimizer history, but the architecture
-and weights must be compatible and the saved crop must be 240³ or 480³.
-Legacy 256³ checkpoints are rejected.
+CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+OMP_NUM_THREADS=16 \
+PYTHONPATH="$(pwd)" \
+torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
+  -c configs/iso4nm_cpt.yaml --trainer.devices=8 --trainer.strategy=ddp \
+  --ckpt_path outputs/cpt_lightning/last.ckpt >> cpt_lightning.log
+```
 
-To extend a run, add `steps=200000` to the resume command. The original
-initializer is retained as metadata and the original learning-rate curve is
-preserved. Beyond its end, training holds the final rate.
+The original initializer is not read on resume. Missing checkpoints, changed
+model or sampling settings, world size, precision or clipping, incomplete AdamW
+state and learning rates inconsistent with the saved schedule stop the run.
+Resume requires a `last.ckpt` with precision and gradient-clipping metadata.
+The saved config records the initial fit; `last.ckpt` records current progress.
+If interrupted before the first completed save, start in a fresh directory.
+To extend a run, use its `config.yaml` and add `--trainer.max_steps=200000`.
+Raise `--trainer.max_epochs` too if you set an epoch limit. Beyond the original
+schedule the learning rate stays at its final value.
+
+### Standalone validation
+
+Use the same model and data settings as the fitted run. This evaluates the
+checkpoint without fitting, writing training logs or replacing checkpoints:
+
+```bash
+PYTHONPATH="$(pwd)" python scripts/train.py validate -c configs/iso4nm_cpt.yaml \
+  --ckpt_path outputs/cpt_lightning/best.ckpt
+```
 
 ## TensorBoard
 
-Run `tensorboard --logdir outputs/cpt` in the `voxel` environment. If you
-changed `output=...`, use that directory instead. Rank zero writes:
+Run `tensorboard --logdir outputs/cpt_lightning` in the `voxel` environment. If you
+changed `--trainer.default_root_dir`, use that directory instead. TensorBoard is
+the default. A configured Lightning logger receives the scalar summaries;
+only TensorBoard receives image panels. Use `--trainer.logger=false` to disable
+event logging. Additional checkpoints must use separate filenames from
+`best.ckpt` and `last.ckpt`. CPT requires its own atomic checkpoint I/O plugin.
 
-- **Training** (first step, every 10 steps and final step): `train/loss`,
-  `train/native_mae`, `train/seam` and `train/lr`. The loss is valid native MSE +
-  0.1 × valid native MAE + 0.05 × patch-boundary penalty, plus the weighted
-  rotation error on probe steps. `train/rotation_mae` averages only probes.
-  `train/section_dropout_fraction` is the fraction of crops with a synthetic gap.
+- **Training** (first step, every 10 steps, epoch and checkpoint boundaries, and final step): `train/loss`,
+`train/native_mae`, `train/seam` and `train/lr`. The loss is valid native MSE +
+0.1 × valid native MAE + 0.05 × patch-boundary penalty, plus the weighted
+rotation error on probe steps. `train/rotation_mae` averages only probes.
+`train/section_dropout_fraction` is the fraction of crops with a synthetic gap.
 - **Excluded targets**: `train/invalid_fraction` and `val/{dataset}/invalid_fraction`
-  count detected defects and all black native targets, not synthetic gaps.
+count detected defects and all black native targets, not synthetic gaps.
 - **Validation** (every 500 steps and final step): `val/{dataset}/{method}/{metric}`
-  reports `mae`, `psnr` and `ssim` after synthetic degradation. Compare `model`
-  (before correction) and `corrected` (the exported method) with `trilinear`
-  and `backprojection` (three interpolated residual updates followed by the
-  same final correction, without a model). Lower `val/mean_corrected_mae` is better.
+reports `mae`, `psnr` and `ssim` after synthetic degradation. Compare `model`
+(before correction) and `corrected` (the exported method) with `trilinear`
+and `backprojection` (three interpolated residual updates followed by the
+same final correction, without a model). Lower `val/mean_corrected_mae` is better.
 - **Input consistency**: `val/{dataset}/native_input/mae` and `corrected_mae`
-  measure agreement before and after correction with no synthetic degradation.
-  `val/{dataset}/native_input/rotation_mae` compares the 4 nm prediction to an
-  inverse-rotated prediction before correction, cycling rotation planes by view.
-  Neither agreement nor equivariance proves that missing detail was recovered.
+measure agreement before and after correction with no synthetic degradation.
+`val/{dataset}/native_input/rotation_mae` compares the 4 nm prediction to an
+inverse-rotated prediction before correction, cycling rotation planes by view.
+Neither agreement nor equivariance proves that missing detail was recovered.
 - **Images** (each epoch end, normally every 500 steps and at the final step):
-  `train/{dataset}/input_above_prediction` and `val/{dataset}/input_above_prediction`.
-  Each panel labels its central **XY, XZ, YZ** slices from left to right.
-  The matching `{stage}/{dataset}/legend` text card gives the sample step,
-  epoch-end step, row meanings and ZYX spacing in nanometres.
+`train/{dataset}/input_above_prediction` and `val/{dataset}/input_above_prediction`.
+Each panel labels its central **XY, XZ, YZ** slices from left to right.
+The matching `{stage}/{dataset}/legend` text card gives the sample step,
+epoch-end step, row meanings and ZYX spacing in nanometres.
 
 Training rows, top to bottom: noisy observation `x1`, actual model input
 `x(t)` at the sampled diffusion time, single-pass denoised estimate, and
@@ -272,16 +292,16 @@ healthy tissue in the same section. Neither a black prediction nor a synthetic
 gap in the input can hide an error against a valid target.
 
 On anisotropic data we degrade a measured in-plane axis and add noise; some
-batches keep the native pitch. With `section_dropout=0.1`, each eligible training
+batches keep the native pitch. With `model.section_dropout=0.1`, each eligible training
 crop has a 10% chance of replacing one intact interior observation with the
 average of its two neighbours. Its target remains intact. The model sees `t=1`
 on that crop so the clean section cannot leak through the flow state. This
 augmentation is never applied to validation or export.
 
-Every `rotation_every=4` optimizer steps, each rank also rotates the first
+Every `model.rotation_every=4` optimizer steps, each rank also rotates the first
 crop's exact state 90° in XZ, YZ or XY, permuting the observed pitches but
 keeping time, noise and gaps paired. The inverse-rotated prediction is a
-no-gradient reference for the normal prediction. `rotation_weight=0.01` scales
+no-gradient reference for the normal prediction. `model.rotation_weight=0.01` scales
 their mean absolute difference on valid fine cells. Set it to zero to disable
 the extra training pass. Validation measures rotation error separately.
 
@@ -315,12 +335,14 @@ conda activate voxel
 CUDA_VISIBLE_DEVICES="0" \
 PYTHONPATH="$(pwd)" \
 python -m voxeldit2.inference data/SNEMI3D/AC3_cc_inputs.h5 outputs/AC3_4nm.h5 \
-  --checkpoint outputs/cpt/best.pt --steps 1
+  --checkpoint outputs/cpt_lightning/best.ckpt --steps 1
 ```
 
 For files without pitch metadata, supply `--spacing Z Y X` in nm. Without
-`--checkpoint`, inference prefers `outputs/cpt/best.pt` and falls back to
-`outputs/cpt/last.pt`. For a nondefault validation sampler, pass the same
+`--checkpoint`, inference prefers `outputs/cpt_lightning/best.ckpt` and falls
+back to `outputs/cpt_lightning/last.ckpt`. Explicit `--checkpoint outputs/cpt/best.pt`
+still works for old weights. Neither format needs the training datasets or EMA
+initializer; 256³ checkpoints are rejected. For a nondefault validation sampler, pass the same
 count to `--steps`. Export corrects the final estimate using only valid
 normalized HDF5 samples. The checkpoint selects the tile size. With H/16
 and AR, 480³ tiles advance 384 voxels; 240³ tiles advance 192. Where possible,

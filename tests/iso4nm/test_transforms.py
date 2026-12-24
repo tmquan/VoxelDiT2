@@ -18,20 +18,29 @@ from voxeldit2.iso4nm.transforms import (
     resample,
 )
 from voxeldit2.iso4nm.transforms.degrade import DEGRADATIONS
-from voxeldit2.train import load_config
+from voxeldit2.train import main
 
 
 @pytest.mark.parametrize("side", [16, 128, 256, 320, 479, 512])
 def test_unsupported_isotropic_grids_are_rejected(side):
     with pytest.raises(ValueError, match="240 or 480"):
-        load_config("configs/iso4nm_cpt.yaml", [f"crop={side}"])
+        main(["fit", "-c", "configs/iso4nm_cpt.yaml", "--check", f"--model.crop={side}"])
     with pytest.raises(ValueError, match="240 or 480"):
         Crops({"crop": side}, True)
 
 
 def test_supported_grid_still_requires_whole_patches():
     with pytest.raises(ValueError, match="divisible"):
-        load_config("configs/iso4nm_cpt.yaml", ["crop=240", "model.patch=32"])
+        main(
+            [
+                "fit",
+                "-c",
+                "configs/iso4nm_cpt.yaml",
+                "--check",
+                "--model.crop=240",
+                "--model.patch=32",
+            ]
+        )
 
 
 def test_fractional_pitch_is_not_rounded_or_stretched():
@@ -133,7 +142,7 @@ def test_no_crop_intersects_held_out_sections():
     raw = np.broadcast_to(np.arange(40, 140)[:, None, None], (100, 4, 4))
     rng = np.random.default_rng(5)
     for _ in range(100):
-        patch = _crop(raw, (10, 4, 4), rng, (35, 67))
+        patch, _ = _crop(raw, (10, 4, 4), rng, (35, 67), low=0)
         assert patch.max() < 75 or patch.min() >= 107
 
 
@@ -144,7 +153,7 @@ def test_training_shuffles_16_orientations_without_changing_validation(
     folder = tmp_path / "EM"
     folder.mkdir()
     # Exactly one possible crop, with a distinct value at each coordinate.
-    raw = np.arange(1, 33, dtype=np.uint8).reshape(2, 4, 4)
+    raw = np.arange(101, 133, dtype=np.uint8).reshape(2, 4, 4)
     for role in ("train", "val"):
         with h5py.File(folder / f"{role}.h5", "w") as f:
             f["main"] = raw
@@ -159,31 +168,35 @@ def test_training_shuffles_16_orientations_without_changing_validation(
     }
     section_axes = set()
     for index in range(12):
-        _, batch, spacing, observed = train[index]
-        section_axis = spacing.index(16)
+        batch = train[index]
+        section_axis = batch.spacing.index(16)
         section_axes.add(section_axis)
-        assert observed[section_axis] == 16
-        assert batch.shape == (batch_size, 1, *native_shape(8, spacing))
-        views = batch[:, 0].movedim(section_axis + 1, 1).mul(255).round().byte().numpy()
+        assert batch.section_axes == (section_axis,) * batch_size
+        assert batch.observed[section_axis] == 16
+        assert batch.raw.shape == (batch_size, 1, *native_shape(8, batch.spacing))
+        views = batch.raw[:, 0].movedim(section_axis + 1, 1).mul(255).round().byte().numpy()
         for start in range(0, batch_size, 16):
             block = views[start : start + 16]
             orientations = {view.tobytes() for view in block}
             assert orientations <= expected and len(orientations) == len(block)
     assert section_axes == {0, 1, 2}
-    torch.testing.assert_close(train[3][1], Crops(cfg, True)[3][1])
-    _, validation, spacing, _ = Crops(cfg, False)[0]
-    assert spacing == (16, 8, 8)
-    torch.testing.assert_close(validation, torch.from_numpy(raw)[None, None].float() / 255)
+    torch.testing.assert_close(train[3].raw, Crops(cfg, True)[3].raw)
+    validation = Crops(cfg, False)[0]
+    assert validation.spacing == (16, 8, 8)
+    assert validation.valid is None and validation.section_axes == (0,)
+    torch.testing.assert_close(validation.raw, torch.from_numpy(raw)[None, None].float() / 255)
 
 
 def test_unequal_pitches_only_allow_per_crop_flips():
     spacing, observed = (12, 8, 6), (12, 12, 6)
     crops = [np.arange(24).reshape(2, 3, 4) + 24 * i for i in range(8)]
-    views, pitch, coarse = _orient_crops(crops, spacing, observed, np.random.default_rng(5))
+    samples = [(crop, None) for crop in crops]
+    views, pitch, coarse, axes = _orient_crops(samples, spacing, observed, np.random.default_rng(5))
+    assert axes == (pitch.index(12),) * len(crops)
     undo = tuple(pitch.index(s) for s in spacing)
     assert tuple(coarse[i] for i in undo) == observed
-    assert len({(view - 24 * i).tobytes() for i, view in enumerate(views)}) == 8
-    for crop, view in zip(crops, views, strict=True):
+    assert len({(view - 24 * i).tobytes() for i, (view, _) in enumerate(views)}) == 8
+    for crop, (view, _) in zip(crops, views, strict=True):
         assert np.shares_memory(crop, view)
         assert view.transpose(undo).shape == crop.shape
 

@@ -1,16 +1,24 @@
 """Compare reconstructions on fully measured native cells."""
 
-import torch.nn.functional as F
+import torch
 
+from ..inference import reconstruct
+from ..losses import rotated_prediction
 from ..transforms import (
     FINE,
+    fill_sections,
+    grid_validity,
     match_measurements,
     measured,
     measurement_error,
+    observed_samples,
     resample,
+    ssim_windows,
     target_validity,
     valid_mean,
 )
+
+MONITOR = "val/mean_corrected_mae"
 
 VALIDATION_KEYS = tuple(
     f"{method}/{metric}"
@@ -41,21 +49,59 @@ def reconstruction_metrics(candidates, raw, spacing, valid=None):
     windows = None
     for tag, volume in candidates.items():
         y, target = measured(volume, raw, spacing)
+        if windows is None:
+            d, h, w = target.shape[-3:]
+            supervised = supervised[..., :d, :h, :w]
+            windows = ssim_windows(supervised)
+            if not windows.flatten(1).any(1).all():
+                raise ValueError("Validation needs fully covered targets with a valid SSIM window")
         err = y - target
         metrics[f"{tag}/mae"] = valid_mean(err.abs(), supervised)
         metrics[f"{tag}/psnr"] = -10 * valid_mean(err.square(), supervised).clamp_min(1e-12).log10()
-        if windows is None:
-            # Exclude every 3³ SSIM window touching a hole, not just its centre.
-            d, h, w = target.shape[-3:]
-            invalid = ~supervised[..., :d, :h, :w]
-            windows = F.max_pool3d(invalid.float(), 3, stride=1, padding=1) == 0
-        _, scores = structural_similarity_index_measure(
-            y,
-            target,
-            data_range=1.0,
-            gaussian_kernel=False,
-            kernel_size=3,
-            return_full_image=True,
-        )
+        # SSIM uses differences of local moments, which lose precision in BF16.
+        with torch.autocast(y.device.type, enabled=False):
+            _, scores = structural_similarity_index_measure(
+                y.float(),
+                target.float(),
+                data_range=1.0,
+                gaussian_kernel=False,
+                kernel_size=3,
+                return_full_image=True,
+            )
         metrics[f"{tag}/ssim"] = valid_mean(scores, windows)
     return metrics
+
+
+def evaluate_view(model, raw, spacing, observed, valid, *, side, steps, view):
+    """Evaluate a fixed crop on both the synthetic and native observation paths."""
+    # Only the degraded measurements may constrain the synthetic reconstruction.
+    samples, sample_mask = observed_samples(raw, spacing, observed, side, valid)
+    x1 = resample(samples, observed, FINE, (side,) * 3)
+    pred = reconstruct(model, x1, observed, steps=steps)
+    corrected = match_measurements(pred, samples, observed, valid=sample_mask)
+    metrics = reconstruction_metrics(
+        {
+            "trilinear": x1,
+            "backprojection": backprojection(x1, samples, observed, sample_mask),
+            "model": pred,
+            "corrected": corrected,
+        },
+        raw,
+        spacing,
+        valid,
+    )
+
+    native_input = resample(fill_sections(raw, valid), spacing, FINE, (side,) * 3)
+    native = reconstruct(model, native_input, spacing, steps=steps)
+    supervised = target_validity(raw, valid)
+    y, target = measured(native, raw, spacing)
+    metrics["native_input/mae"] = valid_mean((y - target).abs(), supervised)
+    y, target = measured(match_measurements(native, raw, spacing, valid=valid), raw, spacing)
+    metrics["native_input/corrected_mae"] = valid_mean((y - target).abs(), supervised)
+    rotated = rotated_prediction(
+        lambda x, pitch: reconstruct(model, x, pitch, steps=steps), native_input, spacing, view
+    )
+    fine_mask = grid_validity(supervised, spacing, FINE, native.shape[-3:])
+    metrics["native_input/rotation_mae"] = valid_mean((native - rotated).abs(), fine_mask)
+    metrics["invalid_fraction"] = (~supervised).float().mean()
+    return metrics, x1, corrected

@@ -1,3 +1,15 @@
-from .reconstruction import VALIDATION_KEYS, backprojection, reconstruction_metrics
+from .reconstruction import (
+    MONITOR,
+    VALIDATION_KEYS,
+    backprojection,
+    evaluate_view,
+    reconstruction_metrics,
+)
 
-__all__ = ["VALIDATION_KEYS", "backprojection", "reconstruction_metrics"]
+__all__ = [
+    "MONITOR",
+    "VALIDATION_KEYS",
+    "backprojection",
+    "evaluate_view",
+    "reconstruction_metrics",
+]

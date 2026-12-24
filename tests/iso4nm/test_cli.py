@@ -1,0 +1,150 @@
+"""LightningCLI validation, linked arguments and read-only preflight."""
+
+from unittest.mock import Mock
+
+import h5py
+import pytest
+import torch
+
+from voxeldit2.iso4nm.datasets import CPTDataModule
+from voxeldit2.iso4nm.modules import VoxelDiT2CPTModule
+from voxeldit2.iso4nm.transforms import native_shape
+from voxeldit2.train import main
+
+CONFIG = "configs/iso4nm_cpt.yaml"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "model.init",
+        "model.init=",
+        "model.init=~",
+        "model.init=#weights.ckpt",
+        "model.init= #local weights",
+        "model.init=~ #local weights",
+        "model.init=false",
+        "model.init=''",
+        "trainer.max_steps=true",
+        "trainer.num_sanity_val_steps=-1",
+        "trainer.num_sanity_val_steps=1.5",
+        "trainer.num_sanity_val_steps=true",
+        "trainer.use_distributed_sampler=true",
+        "trainer.accumulate_grad_batches=2",
+        "trainer.gradient_clip_val=-1",
+        "trainer.gradient_clip_val=.nan",
+        "trainer.limit_val_batches=0",
+        "trainer.val_check_interval=1",
+        "trainer.overfit_batches=1",
+        "model.val_diffusion_steps=0",
+        "model.val_diffusion_steps=1.5",
+        "model.val_diffusion_steps=true",
+        "model.rotation_every=0",
+        "model.rotation_every=true",
+        "model.rotation_weight=-0.1",
+        "model.rotation_weight=.inf",
+        "model.section_dropout=true",
+        "model.section_dropout=1.1",
+        "model.section_dropout=.nan",
+        "model.lr=.nan",
+        "model.lr=.inf",
+        "data.workers=0.5",
+        "data.batch_size=0",
+        "data.steps_per_epoch=0",
+        "model.ar=1",
+        "model.depth=-1",
+        "model.patch=0",
+    ],
+)
+def test_invalid_training_override_is_rejected(override, monkeypatch):
+    monkeypatch.setattr("voxeldit2.train.check_inputs", lambda *_: pytest.fail("Reached preflight"))
+    with pytest.raises((ValueError, SystemExit)) as error:
+        main(["fit", "-c", CONFIG, "--check", f"--{override}"])
+    if isinstance(error.value, SystemExit):
+        assert error.value.code != 0
+
+
+def test_missing_initializer_is_an_input_error(cfg, tmp_path):
+    cfg["model"]["init"] = str(tmp_path / "missing.ckpt")
+    with pytest.raises(FileNotFoundError, match="missing.ckpt"):
+        main({"fit": {**cfg, "check": True}})
+    assert not (tmp_path / "run").exists()
+
+
+def test_invalid_attention_heads_fail_before_preflight():
+    with pytest.raises(ValueError, match="at least 8"):
+        main(
+            [
+                "fit",
+                "-c",
+                CONFIG,
+                "--check",
+                "--model.init=null",
+                "--model.width=16",
+                "--model.heads=4",
+            ]
+        )
+
+
+@pytest.mark.parametrize("batch_size", [2, 4])
+@pytest.mark.parametrize(
+    "overrides,side,token_counts",
+    [([], 480, [8**3, 15**3, 30**3]), (["--model.crop=240"], 240, [4**3, 8**3, 15**3])],
+)
+def test_isotropic_grids_and_patch_counts(overrides, side, token_counts, batch_size, monkeypatch):
+    check = Mock()
+    monkeypatch.setattr("voxeldit2.train.check_inputs", check)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["fit", "-c", CONFIG, "--check", *overrides, f"--data.batch_size={batch_size}"])
+    assert exit_info.value.code == 0
+    module, data = check.call_args.args
+    assert isinstance(module, VoxelDiT2CPTModule) and module.automatic_optimization
+    assert isinstance(data, CPTDataModule)
+    assert (
+        data.hparams.crop == module.hparams.crop == side and data.hparams.batch_size == batch_size
+    )
+    assert data.hparams.seed == module.hparams.seed == 42
+    assert data.hparams.steps_per_epoch == 500 and module.hparams.val_diffusion_steps == 1
+    for spacing, shape in (
+        ((30, 6, 6), (side * 2 // 15, side * 2 // 3, side * 2 // 3)),
+        ((40, 4, 4), (side // 10, side, side)),
+        ((40, 8, 8), (side // 10, side // 2, side // 2)),
+    ):
+        assert native_shape(side, spacing) == native_shape(side, spacing, cover=False) == shape
+    # Exercise full H/16 shapes without allocating the volumes in CI.
+    with torch.device("meta"):
+        model = module.model.eval()
+        lengths = []
+        model.embed.register_forward_hook(lambda _, args, out: lengths.append(out.size(1)))
+        x = torch.empty(batch_size, 1, side, side, side)
+        assert module(x, 1.0, (30, 6, 6)).shape == x.shape
+        assert lengths == token_counts
+
+
+@pytest.mark.parametrize("split", ["train", "val"])
+def test_check_rejects_blank_inputs_before_a_run(cfg, tmp_path, split):
+    with h5py.File(tmp_path / "EM" / f"{split}.h5", "r+") as f:
+        f["main"][:] = 0
+    with pytest.raises(ValueError, match="nonblank tissue"):
+        main({"fit": {**cfg, "check": True}})
+    assert not (tmp_path / "run").exists()
+
+
+def test_legacy_directory_and_pt_files_are_never_training_inputs(cfg, tmp_path, fit):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "last.pt").write_bytes(b"previous run")
+    with pytest.raises(FileExistsError):
+        fit()
+    with pytest.raises(ValueError, match="inference-only"):
+        main({"fit": {**cfg, "ckpt_path": str(run / "last.pt")}})
+    assert {p.name: p.read_bytes() for p in run.iterdir()} == {"last.pt": b"previous run"}
+
+
+def test_fast_dev_run_cannot_overwrite_existing_checkpoint(cfg, tmp_path, fit):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "last.ckpt").write_bytes(b"existing")
+    cfg["trainer"]["fast_dev_run"] = True
+    fit()
+    assert {p.name: p.read_bytes() for p in run.iterdir()} == {"last.ckpt": b"existing"}

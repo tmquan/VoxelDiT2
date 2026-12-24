@@ -17,7 +17,14 @@ from tqdm import tqdm
 
 from ..datasets import intensity_range, raw_spacing, section_validity
 from ..models import predict_clean, validate_crop
-from ..transforms import FINE, fill_sections, match_measurements, resample
+from ..transforms import (
+    FINE,
+    fill_sections,
+    grid_position,
+    grid_shape,
+    match_measurements,
+    resample,
+)
 
 
 @torch.no_grad()
@@ -47,29 +54,33 @@ def tile_layout(side, patch, ar):
 
 
 def _tile_axis(size, cells, pitch, fine, side, stride, halo):
+    def native(i):
+        return grid_position(i * fine, pitch)
+
     # Keep model origins patch-aligned. Move only the write cuts inside the overlap
     # so a measured cell is not corrected independently by two different tiles.
     cuts = [0]
     slack = min(halo, (stride - 1) // 2)
     for boundary in range(stride, size, stride):
         overlap = range(boundary - slack, min(boundary + slack + 1, size))
-        shared = (i for i in overlap if (i * fine) % pitch == 0)
+        shared = (i for i in overlap if native(i).is_integer())
         cuts.append(min(shared, key=lambda i: abs(i - boundary), default=boundary))
     cuts.append(size)
 
     for i, (lo, hi) in enumerate(pairwise(cuts)):
         start = i * stride - halo
         # Read neighbours for interpolation, but project only onto cells in this core.
-        first = max(0, math.floor(start * fine / pitch) - 1)
-        stop = min(cells, math.ceil((start + side) * fine / pitch) + 1)
-        left = math.floor(lo * fine / pitch)
-        right = min(cells, math.ceil(hi * fine / pitch))
+        first = max(0, math.floor(native(start)) - 1)
+        stop = min(cells, math.ceil(native(start + side)) + 1)
+        position = native(lo)
+        left = math.floor(position)
+        right = min(cells, math.ceil(native(hi)))
         yield (
             slice(first, stop),
             start * fine - first * pitch,
             slice(lo - start, hi - start),
             slice(left - first, right - first),
-            left * pitch - lo * fine,
+            0 if left == position else left * pitch - lo * fine,
             slice(lo, hi),
         )
 
@@ -116,11 +127,10 @@ def _registration(raw, result, spacing):
     if "cropped_region_offset_zyx" in src and "cropped_region_shape_zyx" in src:
         start = np.asarray(src["cropped_region_offset_zyx"])
         stop = start + src["cropped_region_shape_zyx"]
-        scale = np.asarray(spacing) / FINE
         # Include every fine cell intersecting the source region.
-        first = np.floor(start * scale).astype(np.int64)
+        first = np.asarray(grid_shape(start, spacing, FINE, cover=False))
         dst["cropped_region_offset_zyx"] = first
-        dst["cropped_region_shape_zyx"] = np.ceil(stop * scale).astype(np.int64) - first
+        dst["cropped_region_shape_zyx"] = grid_shape(stop, spacing, FINE) - first
 
 
 @contextmanager
@@ -159,9 +169,7 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
     with h5py.File(source, "r") as f:
         raw = f["main"]
         spacing = raw_spacing(raw, spacing)
-        shape = tuple(
-            math.ceil(n * s / h) for n, s, h in zip(raw.shape, spacing, FINE, strict=True)
-        )
+        shape = grid_shape(raw.shape, spacing, FINE)
         stride, halo = (side, 0) if max(shape) <= side else tile_layout(side, model.patch, model.ar)
         with _output(destination, shape) as result:
             _registration(raw, result, spacing)
@@ -183,7 +191,10 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
                 data = ((data - lo) / (hi - lo)).clamp(0, 1)
                 x1 = resample(fill_sections(data, valid), spacing, FINE, (side,) * 3, offset)
                 tile = rearrange(x1, "z y x -> 1 1 z y x")
-                prediction = reconstruct(model, tile, spacing, steps)
+                with torch.autocast(
+                    device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
+                ):
+                    prediction = reconstruct(model, tile, spacing, steps)
                 core = rearrange(prediction, "1 1 z y x -> z y x")[keep]
                 core_mask = valid[samples] if valid is not None else None
                 core = match_measurements(core, data[samples], spacing, origin, valid=core_mask)

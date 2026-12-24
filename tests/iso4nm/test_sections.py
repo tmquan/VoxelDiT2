@@ -5,6 +5,7 @@ import torch
 
 from voxeldit2.iso4nm.callbacks import capture_panel
 from voxeldit2.iso4nm.datasets import Crops, section_validity
+from voxeldit2.iso4nm.datasets.lazy import _orient_crops
 from voxeldit2.iso4nm.datasets.sections import severely_damaged
 from voxeldit2.iso4nm.losses import flow_loss, rotated_prediction
 from voxeldit2.iso4nm.metrics import backprojection, reconstruction_metrics
@@ -47,18 +48,60 @@ def test_crop_filter_is_train_only_and_mask_tracks_all_orientations(tmp_path, ti
         (folder / f"{role}.h5.norm.json").write_text('{"min": 74, "max": 174}')
     spec = {"spacing": [8, 4, 4], "train": ["train.h5"], "val": ["val.h5"]}
     cfg = dict(data_root=tmp_path, datasets={"EM": spec}, seed=42, batch_size=16, crop=16)
-    train = Crops(cfg, True, with_mask=True)
+    train = Crops(cfg, True)
     for i in range(8):
-        _, x, _, _, valid = train[i]
-        assert torch.equal(valid, x > 0)
-        assert (~valid).sum() == 16 * 36
+        batch = train[i]
+        assert torch.equal(batch.valid, batch.raw > 0)
+        assert (~batch.valid).sum() == 16 * 36
     for role in ("train", "val"):
         with h5py.File(folder / f"{role}.h5", "r+") as f:
             f["main"][3] = 30
     with pytest.raises(ValueError, match="nonblank tissue"):
         train[0]
-    _, raw, _, _, valid = Crops(cfg, False, with_mask=True)[0]
-    assert not valid[:, :, 3].any() and torch.equal(valid, raw > 0)
+    batch = Crops(cfg, False)[0]
+    assert not batch.valid[:, :, 3].any() and torch.equal(batch.valid, batch.raw > 0)
+
+
+@pytest.mark.parametrize("partial_only", [True, False])
+def test_validation_requires_scorable_covered_targets(tmp_path, tiny_grids, partial_only):
+    folder = tmp_path / "EM"
+    folder.mkdir()
+    raw = np.full((10, 24, 24), 40, dtype=np.uint8)
+    if partial_only:
+        raw[-1] = 140
+    else:
+        raw[1::2] = 140
+    for split in ("train", "val"):
+        with h5py.File(folder / f"{split}.h5", "w") as f:
+            f["main"] = raw
+    (folder / "val.h5.norm.json").write_text('{"min": 74, "max": 174}')
+    spec = {"spacing": [10, 4, 4], "train": ["train.h5"], "val": ["val.h5"]}
+    data = Crops(dict(data_root=tmp_path, datasets={"EM": spec}, seed=42, crop=24), False)
+    with pytest.raises(ValueError, match="SSIM window"):
+        data.check_crops()
+
+
+def test_isotropic_turns_keep_the_physical_section_axis_for_each_crop():
+    raw = np.full((5, 5, 5), 0.8, dtype=np.float32)
+    raw[2] = 0
+    samples = [(raw, raw > 0)] * 16
+    axes_seen = set()
+    rng = np.random.default_rng(42)
+    for _ in range(8):
+        views, spacing, observed, axes = _orient_crops(samples, FINE, FINE, rng)
+        axes_seen.update(axes)
+        images, masks = zip(*views, strict=True)
+        x = torch.from_numpy(np.stack(images))[:, None]
+        valid = torch.from_numpy(np.stack(masks))[:, None]
+        filled, _ = observed_samples(x, spacing, observed, 5, valid, section_axes=axes)
+        assert filled.eq(0.8).all()
+    assert axes_seen == {0, 1, 2}
+
+    x = torch.full((3, 1, 3, 3, 3), 0.2)
+    for axis in range(3):
+        x[axis, 0].select(axis, 1).fill_(0.9)
+    dropped, indices = drop_sections(x, None, (0, 1, 2), 1, torch.Generator().manual_seed(1))
+    assert dropped.eq(0.2).all() and indices.eq(1).all()
 
 
 def test_real_holes_never_contribute_to_loss_metrics_or_consistency():
@@ -194,6 +237,7 @@ def test_synthetic_gap_uses_only_clean_neighbours_and_preserves_target(axis):
             6,
             2,
             19,
+            section_axes=axis,
             section_dropout=1,
             on_prediction=capture,
         )
