@@ -41,7 +41,9 @@ OMP_NUM_THREADS=2 python -m pytest -q
 
 `data/`, `weights/` and `outputs/` are local, ignored paths. `data/` can
 be a directory or a symlink. The default [configuration](configs/iso4nm_cpt.yaml)
-lists the required raw files under `SNEMI3D/`, `CREMI3D/` and `MICRONS/`.
+lists the required images under `SNEMI3D/`, `CREMI3D/`, `MICRONS/` and `FIB-SEM/`.
+If you have only the full cortex HDF5, [create its two views](docs/DATASETS.md#fib-sem-cortex)
+before checking the inputs.
 For another collection, make a local YAML with the appropriate spacing and
 disjoint training and validation files. See [data conventions](docs/DATASETS.md).
 
@@ -68,10 +70,10 @@ python -m voxeldit2.train fit -c configs/iso4nm_cpt.yaml --check \
   --data.data_root=/path/to/data --model.init=/path/to/model.ckpt
 ```
 
-The default check should report 16 training and 5 validation volumes. It
+The default check should report 17 training and 6 validation volumes. It
 checks weight shapes, volume headers, file identity across splits and
 normalization. It uses the training crop filter on each source and reads
-the same 24 validation crops as the default run. It reports visible CUDA
+the same 32 validation crops as the default run. It reports visible CUDA
 devices without starting a GPU step or writing a checkpoint.
 Training also runs a [Lightning sanity check](README.md#automatic-sanity-check)
 before the first optimizer update, including on resume.

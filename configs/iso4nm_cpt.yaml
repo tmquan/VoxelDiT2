@@ -82,3 +82,13 @@ data:
         - minnie65_mip0_4096x4096x800_x140000_y80000_z17500_volume.h5
       val:
         - minnie65_mip0_4096x4096x800_x70000_y90000_z17000_volume.h5
+    FIB-SEM:
+      spacing:
+        - 4
+        - 4
+        - 4
+      # Virtual views of the same acquisition, separated by 512 unused Z sections.
+      train:
+        - jrc_mus-cortex-3/train.h5
+      val:
+        - jrc_mus-cortex-3/val.h5

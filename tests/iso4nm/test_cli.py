@@ -1,11 +1,14 @@
 """LightningCLI validation, linked arguments and read-only preflight."""
 
+from pathlib import Path
 from unittest.mock import Mock
 
 import h5py
 import pytest
 import torch
+import yaml
 
+from scripts.split_fibsem import split_cortex
 from voxeldit2.iso4nm.datasets import CPTDataModule
 from voxeldit2.iso4nm.modules import VoxelDiT2CPTModule
 from voxeldit2.iso4nm.transforms import native_shape
@@ -119,6 +122,28 @@ def test_isotropic_grids_and_patch_counts(overrides, side, token_counts, batch_s
         x = torch.empty(batch_size, 1, side, side, side)
         assert module(x, 1.0, (30, 6, 6)).shape == x.shape
         assert lengths == token_counts
+
+
+def test_fibsem_config_uses_disjoint_virtual_views(tmp_path):
+    folder = tmp_path / "FIB-SEM" / "jrc_mus-cortex-3"
+    folder.mkdir(parents=True)
+    path = folder / "jrc_mus-cortex-3.h5"
+    with h5py.File(path, "x") as f:
+        # Only allocate the chunks containing split-boundary sentinels.
+        main = f.create_dataset("main", (5910, 6395, 6351), "u1", chunks=(32, 32, 32))
+        main.attrs["resolution_zyx_nm"] = (4, 4, 4)
+        main[[0, 4607, 4608, 5119, 5120, 5909], 0, 0] = [11, 12, 13, 14, 15, 16]
+    split_cortex(path)
+    spec = yaml.safe_load(Path(CONFIG).read_text())["data"]["datasets"]["FIB-SEM"]
+    data = CPTDataModule(str(tmp_path), {"FIB-SEM": spec}, crop=480, seed=42)
+    data.setup("fit")
+    for dataset, depth, bounds in ((data.train_set, 4608, [11, 12]), (data.val_set, 790, [15, 16])):
+        (name,) = dataset.manifest
+        with h5py.File(tmp_path / name, "r") as f:
+            view = f["main"]
+            assert view.is_virtual and view.id.get_storage_size() == 0
+            assert view.shape == (depth, 6395, 6351)
+            assert view[[0, depth - 1], 0, 0].tolist() == bounds
 
 
 @pytest.mark.parametrize("split", ["train", "val"])

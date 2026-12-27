@@ -70,7 +70,7 @@ python scripts/train.py fit -c configs/iso4nm_cpt.yaml --check
 
 The check validates the local weights, checks split membership, samples a
 usable training crop from every source and replays all fixed validation crops.
-For the default run, confirm 16 training volumes, 5 validation volumes and
+For the default run, confirm 17 training volumes, 6 validation volumes and
 8 visible CUDA devices before continuing.
 
 ### Automatic sanity check
@@ -186,9 +186,13 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 OMP_NUM_THREADS=16 \
 PYTHONPATH="$(pwd)" \
 torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
-  -c configs/iso4nm_cpt.yaml --trainer.devices=8 --trainer.strategy=ddp \
+  -c outputs/cpt_lightning/config.yaml --trainer.devices=8 --trainer.strategy=ddp \
   --ckpt_path outputs/cpt_lightning/last.ckpt >> cpt_lightning.log
 ```
+
+Use the saved config to resume a run started before FIB-SEM was added.
+To train on all four datasets, start a fresh fit with `configs/iso4nm_cpt.yaml`
+and an empty directory such as `--trainer.default_root_dir=outputs/cpt_fibsem`.
 
 The original initializer is not read on resume. Missing checkpoints, changed
 model or sampling settings, world size, precision or clipping, incomplete AdamW
@@ -251,24 +255,24 @@ the augmented axis and zero-based index of an intentionally withheld section.
 
 Validation rows: degraded input `x1`, corrected denoised output and measured EM.
 Metrics average eight fixed crops per dataset by default; images show the first
-one. In both panels the measured EM is displayed on the 4 nm grid by nearest
-cell, not as 4 nm ground truth. If a crop has excluded targets, the extra **Valid
+one. The FIB-SEM target is already on the 4 nm grid. Coarser measurements are
+shown by nearest cell for comparison. If a crop has excluded targets, the extra **Valid
 targets** row shows excluded regions in black. All validation passes use the
 same diffusion step count. Sanity checks write no images. Step timing goes to
 the status log, not TensorBoard.
 
 ## What is supervised
 
-All arrays and pitch tuples are **ZYX**. The loader samples raw uint8 `main`
-HDF5 crops, balanced across SNEMI3D/Kasthuri, CREMI3D and MICrONS. It holds out
-AC3/AC4 (including their section range in the large training volume), CREMI C
-and C+, and the MICrONS x70000/y90000 crop. Input files are read-only. Intensities
+All arrays and pitch tuples are **ZYX**. The loader samples uint8 `main` HDF5
+crops equally across SNEMI3D/Kasthuri, CREMI3D, MICrONS and FIB-SEM.
+See [dataset splits](docs/DATASETS.md#inputs-for-continued-pretraining) for the
+held-out volumes and the spatial split of the mouse cortex. Input files are read-only. Intensities
 outside `.h5.norm.json` bounds are clipped; without a sidecar the range is
 0–255. `--check` reports clipping on a center sample, not the whole volume.
 
-At 4 nm spacing, 480³ covers 1,920 nm per axis: 64×320×320, 48×480×480 or
-48×240×240 native cells respectively. The 240³ grid covers 960 nm per axis:
-32×160×160, 24×240×240 or 24×120×120. Upsampling uses cell centres and physical pitches,
+At 4 nm spacing, 480³ covers 1,920 nm per axis: 64×320×320, 48×480×480,
+48×240×240 or 480³ native cells respectively. The 240³ grid covers 960 nm per axis:
+32×160×160, 24×240×240, 24×120×120 or 240³. Upsampling uses cell centres and physical pitches,
 not ratios of rounded array sizes. Reduction averages whole blocks on aligned
 integer grids and weights cells by physical overlap for fractional or shifted grids.
 
@@ -315,8 +319,8 @@ Training and every reverse step bound predicted intensities to `[0,1]` before
 averaging or integration. The loss scores only fully covered, valid measured
 cells; validation also excludes SSIM windows touching a defect.
 A separate penalty discourages discontinuities in the correction across token boundaries.
-True 4 nm isotropic inputs can instead be degraded to any of the seven coarser
-acquisitions and supervised directly.
+For FIB-SEM, each crop is degraded to one of seven coarser acquisition grids
+and scored directly against the original 4 nm measurements.
 
 For reconstruction, average the model's prediction back onto the acquisition
 grid, lift the difference from the observed samples onto the 4 nm grid and

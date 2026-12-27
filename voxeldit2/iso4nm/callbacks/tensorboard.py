@@ -55,7 +55,7 @@ def log_panel(writer, step, stage, name, rows, *, sample_step):
         f"**{title}** · sample step {sample_step:,} · epoch end {step:,}  \n"
         "Columns: XY (fixed Z), XZ (fixed Y), YZ (fixed X). Spacing is ZYX.\n\n"
         f"{legend}\n\n{explanation}\n\n"
-        "Measured EM is shown on the 4 nm grid for comparison, not a 4 nm label. "
+        "Measured EM uses its native spacing. Coarser cells are repeated for display on the 4 nm grid. "
         "In Valid targets, black means a defect or a black measured voxel. Synthetic input gaps remain supervised.",
         step,
     )

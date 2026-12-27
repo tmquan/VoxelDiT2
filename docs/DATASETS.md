@@ -13,6 +13,8 @@ Only raw images are used:
   and padded C+.
 - `MICRONS/` (40, 8, 8 nm): train on eleven listed volumes; hold out
   `x70000_y90000` for validation.
+- `FIB-SEM/` (4, 4, 4 nm): use [separate Z regions](#fib-sem-cortex) of the
+  Janelia mouse cortex as training and validation targets.
 
 Each HDF5 file must contain a nonempty uint8 `main[Z,Y,X]` image. Spacings
 are in **ZYX** order. `resolution_zyx_nm` and `voxel_size_nm_zyx`, if present,
@@ -35,6 +37,31 @@ A crop needs more than 70% nonzero voxels and a raw standard deviation above
 The [source inventory](DATASETS.csv) includes additional images and annotation
 metadata in **XYZ** order. Its source splits are not the CPT split. The notes
 below document tissue overlap and optional labels, not extra training inputs.
+
+## FIB-SEM cortex
+
+The [Janelia mouse cerebral cortex](https://doi.org/10.25378/janelia.28754702)
+(`jrc_mus-cortex-3`, CellMap Project Team et al., CC BY 4.0) uses the full
+`recon-1/em/fibsem-int16/s0` grid. The local `jrc_mus-cortex-3.h5` contains
+only the contrast-inverted uint8 `main` image, shape 5910 × 6395 × 6351 ZYX.
+Source zero remains zero; the source window 872–1330 maps linearly to 255–1
+with clipping. The HDF5 attributes record the conversion and source.
+
+Keep these files together in `data/FIB-SEM/jrc_mus-cortex-3/`:
+
+- `jrc_mus-cortex-3.h5`: the full image.
+- `train.h5`: virtual view of sections `[0, 4608)`.
+- `val.h5`: virtual view of sections `[5120, 5910)`.
+
+The views reference the image by relative path and store no extra voxels.
+The 512 intervening sections (2.048 µm) are unused. This tests a held-out
+region of the same acquisition, not an independent specimen.
+
+If only the full HDF5 is present, create both views once from the project root:
+
+```bash
+PYTHONPATH="$(pwd)" python scripts/split_fibsem.py
+```
 
 ## Section defects
 
