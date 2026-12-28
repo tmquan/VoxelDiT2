@@ -199,7 +199,6 @@ def main(args=None):
             "num_sanity_val_steps": 2,
             "gradient_clip_val": 1.0,
             "check_val_every_n_epoch": None,
-            "reload_dataloaders_every_n_epochs": 1,
             "use_distributed_sampler": False,
         },
     )

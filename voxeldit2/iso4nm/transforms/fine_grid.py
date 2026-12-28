@@ -48,9 +48,9 @@ def _averages(m, a, n, b, start, device):
 
 @lru_cache(maxsize=32)
 @torch.inference_mode(False)
-def _fractional_lift(side, fine, cells, pitch, start):
+def _fractional_lift(side, fine, cells, pitch, start, device, dtype):
     # Do not force a partial edge cell to explain its entire native measurement.
-    weights = _averages(side, fine, cells, pitch, start, "cpu")
+    weights = _averages(side, fine, cells, pitch, start, device)
     coverage = weights.sum(0)
     if not (coverage > 0).all():
         raise ValueError("Fine cell has no overlap with the measurements")
@@ -59,7 +59,7 @@ def _fractional_lift(side, fine, cells, pitch, start):
     full = slice(first, math.floor(grid_position(side * fine - start, pitch)))
     a = weights[full]
     residual = torch.eye(cells, dtype=a.dtype, device=a.device)[full] - a @ prior
-    return prior + a.T @ torch.linalg.solve(a @ a.T, residual)
+    return (prior + a.T @ torch.linalg.solve(a @ a.T, residual)).to(dtype)
 
 
 def clean_lift(raw, spacing, side):
@@ -87,7 +87,7 @@ def _lift(raw, spacing, shape, offset):
         if start == 0 and pitch % fine == 0:
             repeats.append(min(side, int(pitch / fine)))
         else:
-            lift = _fractional_lift(side, fine, x.size(axis), pitch, start).to(x)
+            lift = _fractional_lift(side, fine, x.size(axis), pitch, start, x.device, x.dtype)
             x = _apply_axis(x, lift, axis)
             repeats.append(1)
     # Lift fractional axes first so integer replication needs just one allocation.

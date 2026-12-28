@@ -1,12 +1,49 @@
 """Deterministic pre-batched crops and equally weighted validation groups."""
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
 import h5py
 import numpy as np
 import pytorch_lightning as pl
-from torch.utils.data import DataLoader, DistributedSampler
+import torch
+from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 from ..transforms import validate_grid
-from .lazy import Crops
+from .lazy import ByteBatch, Crops
+
+
+@dataclass
+class _RawCrops(Dataset):
+    crops: Crops
+
+    def __getitem__(self, index):
+        return self.crops.read_candidates(index)
+
+
+def _prefetch(batches, crops, stream):
+    """Overlap HDF5 retries and device work with training, bounded to two uint8 batches."""
+
+    def prepare():
+        candidates = next(batches, None)
+        if candidates is None:
+            return None
+        with torch.cuda.device(stream.device), torch.cuda.stream(stream):
+            batch = crops.prepare(candidates, stream.device)
+            return batch, stream.record_event()
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpt-input") as pool:
+        pending = deque(pool.submit(prepare) for _ in range(2))
+        while (ready := pending.popleft().result()) is not None:
+            pending.append(pool.submit(prepare))
+            batch, event = ready
+            consumer = torch.cuda.current_stream(stream.device)
+            consumer.wait_event(event)
+            batch.crop.raw.record_stream(consumer)
+            if batch.crop.valid is not None:
+                batch.crop.valid.record_stream(consumer)
+            yield batch
 
 
 class _CropSampler(DistributedSampler):
@@ -42,6 +79,20 @@ class _CropSampler(DistributedSampler):
 class _CropLoader(DataLoader):
     """Lightning state is based on completed updates, never worker prefetch."""
 
+    _stream = None
+
+    def __iter__(self):
+        batches = super().__iter__()
+        if not isinstance(self.dataset, _RawCrops):
+            return batches
+        device = self.sampler.trainer.strategy.root_device
+        crops = self.dataset.crops
+        if not self.num_workers:
+            return (crops.prepare(batch, device) for batch in batches)
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=device)
+        return _prefetch(batches, crops, self._stream)
+
     def state_dict(self):
         return {"step": self.sampler.trainer.global_step}
 
@@ -72,9 +123,15 @@ class CPTDataModule(pl.LightningDataModule):
         self.save_hyperparameters(logger=False)
 
     def setup(self, stage):
+        # The four fixed 480³ views per rank on eight GPUs fit even with dense masks.
+        self._val_cache = {}
+        self._val_bytes_left = 256 * 2**20 if stage == "fit" else 0
         if stage == "fit":
             self.train_set = Crops(self.hparams, True)
         self.val_set = Crops(self.hparams, False)
+
+    def teardown(self, stage):
+        self._val_cache.clear()
 
     def state_dict(self):
         return {
@@ -88,13 +145,34 @@ class CPTDataModule(pl.LightningDataModule):
             raise ValueError("Changed input manifest or world size; cannot safely resume")
 
     def train_dataloader(self):
+        workers = self.hparams.workers
+        cuda = self.trainer.strategy.root_device.type == "cuda"
         return _CropLoader(
-            self.train_set,
+            _RawCrops(self.train_set) if cuda else self.train_set,
             sampler=_CropSampler(self.trainer, self.hparams.steps_per_epoch),
             batch_size=None,
-            num_workers=self.hparams.workers,
-            pin_memory=self.trainer.strategy.root_device.type == "cuda",
+            num_workers=workers,
+            persistent_workers=workers > 0 and not self.trainer.reload_dataloaders_every_n_epochs,
+            pin_memory=cuda,
         )
+
+    def on_after_batch_transfer(self, batch, dataloader_idx):
+        return batch.normalized() if isinstance(batch, ByteBatch) else batch
+
+    def _validation_crop(self, index):
+        # The validation loader has no subprocesses, so this already runs on the rank.
+        device = self.trainer.strategy.root_device
+        if device.type != "cuda":
+            return self.val_set[index]
+        batch = self._val_cache.get(index)
+        if batch is None:
+            batch = self.val_set.prepare(self.val_set.read_candidates(index), device)
+            mask = batch.crop.valid
+            size = batch.crop.raw.nbytes + (mask.nbytes if mask is not None else 0)
+            if size <= self._val_bytes_left:
+                self._val_cache[index] = batch
+                self._val_bytes_left -= size
+        return batch.normalized()
 
     def validation_group(self, group, *, sanity=False):
         indices = self.val_set.validation_indices(group)
@@ -102,7 +180,7 @@ class CPTDataModule(pl.LightningDataModule):
         if sanity:
             indices = indices[:world]
         views = [
-            (view, self.val_set[indices[view]])
+            (view, self._validation_crop(indices[view]))
             for view in range(self.trainer.global_rank, len(indices), world)
         ]
         return self.val_set.groups[group][0], len(indices), views

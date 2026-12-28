@@ -2,11 +2,12 @@ import h5py
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 
 from voxeldit2.iso4nm.callbacks import capture_panel
 from voxeldit2.iso4nm.datasets import Crops, section_validity
 from voxeldit2.iso4nm.datasets.lazy import _orient_crops
-from voxeldit2.iso4nm.datasets.sections import severely_damaged
+from voxeldit2.iso4nm.datasets.sections import screen_crop, severely_damaged
 from voxeldit2.iso4nm.losses import flow_loss, rotated_prediction
 from voxeldit2.iso4nm.metrics import backprojection, reconstruction_metrics
 from voxeldit2.iso4nm.transforms import (
@@ -18,6 +19,59 @@ from voxeldit2.iso4nm.transforms import (
     native_shape,
     observed_samples,
 )
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_contrast_screen_keeps_the_full_crop_cutoff_when_sampled_planes_are_flat(as_tensor):
+    patch = np.full((32, 8, 8), 100, dtype=np.uint8)
+    raw = torch.from_numpy(patch) if as_tensor else patch
+    patch[1::2] = 104
+    assert patch.std() == 2 and not screen_crop(raw, 0, None)[0]
+    patch[1::2] = 106
+    assert patch[::16].std() == 0 and screen_crop(raw, 0, None)[0]
+    patch[:10] = 0
+    assert not screen_crop(raw, 0, patch.shape)[0]
+
+
+def test_section_and_volume_cutoffs_include_equality():
+    valid = torch.ones(6, 20, 20, dtype=torch.bool)
+    valid[0, :10, :10] = False  # 25% in one plane, 5% across the first five planes
+    for mask in (valid, valid.numpy().copy()):
+        assert not severely_damaged(mask[:5])
+        mask[1, 0, 0] = False
+        assert severely_damaged(mask[:5]) and not severely_damaged(mask)
+        mask[0, 15, 15] = False
+        assert severely_damaged(mask)
+
+
+def test_tensor_retry_keeps_the_second_proposal_and_exact_augmentation_rng(cfg, tmp_path):
+    path = tmp_path / "EM/train.h5"
+    raw = np.random.default_rng(8).integers(100, 220, (64, 16, 16), dtype=np.uint8)
+    # For this seed, index 1 draws z=10 (rejected), 28 (partial gap), then 29 (clean).
+    raw[12] = 0
+    raw[28, 3:10, 3:10] = 0
+    with h5py.File(path, "w") as f:
+        f["main"] = raw
+    data = Crops({**cfg["data"], "batch_size": 2, "crop": 16, "seed": 42}, True)
+    candidates = data.read_candidates(1)
+    assert candidates.images[0][2].eq(0).all()
+    expected = data[1]
+    actual = data.prepare(candidates, "cpu").normalized()
+    assert actual.spacing == expected.spacing and actual.observed == expected.observed
+    assert actual.section_axes == expected.section_axes
+    assert torch.equal(actual.raw, expected.raw)
+    assert torch.equal(actual.valid, expected.valid) and actual.valid[1].all()
+    assert (~actual.valid[0]).sum() == 49
+
+
+@pytest.mark.parametrize("shape", [(3, 2, 4), (8, 31, 41)])
+def test_byte_mask_matches_float_pooling_at_borders_and_density_threshold(shape):
+    image = np.random.default_rng(42).integers(0, 100, shape, dtype=np.uint8)
+    dark = torch.from_numpy(image <= 79)
+    density = F.avg_pool2d(dark.float(), 5, stride=1, padding=2, count_include_pad=False)
+    invalid = dark & (F.max_pool2d(density, 5, stride=1, padding=2) >= 0.8)
+    expected = (~invalid).numpy() if invalid.any() else None
+    np.testing.assert_array_equal(section_validity(image, 79), expected)
 
 
 def test_native_detection_distinguishes_local_dropouts_from_isolated_clipping():
@@ -79,6 +133,8 @@ def test_validation_requires_scorable_covered_targets(tmp_path, tiny_grids, part
     data = Crops(dict(data_root=tmp_path, datasets={"EM": spec}, seed=42, crop=24), False)
     with pytest.raises(ValueError, match="SSIM window"):
         data.check_crops()
+    with pytest.raises(ValueError, match="SSIM window"):
+        data.prepare(data.read_candidates(0), "cpu")
 
 
 def test_isotropic_turns_keep_the_physical_section_axis_for_each_crop():

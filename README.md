@@ -117,6 +117,7 @@ conda activate voxel
 CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 OMP_NUM_THREADS=32 \
+OPENBLAS_NUM_THREADS=1 \
 PYTHONPATH="$(pwd)" \
 torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
   -c configs/iso4nm_cpt.yaml --trainer.devices=8 --trainer.strategy=ddp >> cpt_lightning.log
@@ -142,6 +143,21 @@ and `32-true` on CPU unless overridden. These are the supported
 `--trainer.precision` settings. Physical resampling and scoring stay in FP32.
 Global batch size is `data.batch_size` times the number of GPUs
 (16 for 2 crops on each of 8 GPUs).
+
+`data.workers` is **per GPU** (16 × 8 = 128 loader processes). Lightning reuses
+them across epochs. Set `--data.workers=0` for synchronous loading without prefetch.
+`OPENBLAS_NUM_THREADS=1` keeps each worker from starting large CPU thread pools.
+
+On CUDA, workers read and decompress native uint8 HDF5 crops on the CPU. Each
+rank uses a separate CUDA stream to prepare up to two batches ahead: tissue
+screening, section masks, axis permutations, quarter-turns and flips. Retries
+follow the same seeded draw order. Lightning normalizes the next batch in
+FP32 on the GPU. No CuPy or cuCIM installation is needed.
+
+Validation uses the same GPU screening and calibration. During a fit, each
+rank caches up to 256 MiB of fixed validation crops and masks on its GPU.
+Training crops are never cached across epochs. CPU training and `--check`
+do not require CUDA.
 
 Scheduled validation runs every 500 training steps and at the end. Both validation
 and export default to **one reverse step and one measurement correction**.
@@ -184,11 +200,16 @@ conda activate voxel
 CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 OMP_NUM_THREADS=16 \
+OPENBLAS_NUM_THREADS=1 \
 PYTHONPATH="$(pwd)" \
 torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
   -c outputs/cpt_lightning/config.yaml --trainer.devices=8 --trainer.strategy=ddp \
+  --trainer.reload_dataloaders_every_n_epochs=0 \
   --ckpt_path outputs/cpt_lightning/last.ckpt >> cpt_lightning.log
 ```
+
+The reload override enables worker reuse with older saved configs. Changing
+the worker count on resume keeps crop order fixed by optimizer step and rank.
 
 Use the saved config to resume a run started before FIB-SEM was added.
 To train on all four datasets, start a fresh fit with `configs/iso4nm_cpt.yaml`

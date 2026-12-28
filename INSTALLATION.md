@@ -30,11 +30,12 @@ python -m uv pip check --python "$CONDA_PREFIX/bin/python"
 ```
 
 Optional: run the CPU tests. They generate small temporary volumes and do
-not require any real data, model weights or network access.
+not require any real data, model weights or network access. Omit
+`CUDA_VISIBLE_DEVICES=""` to also test the CUDA loader on a visible GPU.
 
 ```bash
 python -m uv pip install --python "$CONDA_PREFIX/bin/python" pytest==9.2.0
-OMP_NUM_THREADS=2 python -m pytest -q
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 python -m pytest -q
 ```
 
 ## 2. Supply local data and weights

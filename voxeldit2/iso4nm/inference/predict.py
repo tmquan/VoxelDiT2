@@ -15,7 +15,7 @@ import torch
 from einops import rearrange
 from tqdm import tqdm
 
-from ..datasets import intensity_range, raw_spacing, section_validity
+from ..datasets import intensity_range, normalize, raw_spacing, section_validity
 from ..models import predict_clean, validate_crop
 from ..transforms import (
     FINE,
@@ -183,12 +183,9 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
             ]
             for region in tqdm(product(*axes), total=math.prod(map(len, axes)), unit="tile"):
                 src, offset, keep, samples, origin, dst = zip(*region, strict=True)
-                pixels = raw[src]
+                pixels = torch.as_tensor(raw[src], device=device)
                 valid = section_validity(pixels, lo)
-                if valid is not None:
-                    valid = torch.as_tensor(valid, device=device)
-                data = torch.as_tensor(pixels, device=device, dtype=torch.float32)
-                data = ((data - lo) / (hi - lo)).clamp(0, 1)
+                data = normalize(pixels, (lo, hi))
                 x1 = resample(fill_sections(data, valid), spacing, FINE, (side,) * 3, offset)
                 tile = rearrange(x1, "z y x -> 1 1 z y x")
                 with torch.autocast(

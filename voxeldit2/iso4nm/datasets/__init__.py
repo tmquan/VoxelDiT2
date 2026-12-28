@@ -1,5 +1,5 @@
 from .datamodule import CPTDataModule
-from .lazy import CropBatch, Crops, intensity_range, raw_spacing
+from .lazy import CropBatch, Crops, intensity_range, normalize, raw_spacing
 from .sections import section_validity
 
 __all__ = [
@@ -7,6 +7,7 @@ __all__ = [
     "CropBatch",
     "Crops",
     "intensity_range",
+    "normalize",
     "raw_spacing",
     "section_validity",
 ]

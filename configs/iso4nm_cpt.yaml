@@ -11,7 +11,7 @@ trainer:
   num_sanity_val_steps: 2
   enable_model_summary: false
   use_distributed_sampler: false  # already sharded by absolute batch index
-  reload_dataloaders_every_n_epochs: 1
+  reload_dataloaders_every_n_epochs: 0  # reuse the workers; the sampler advances by global step
 
 model:
   init: weights/pixeldit2_h16_in256_ep600.ckpt  # fresh fits only; null for scratch
