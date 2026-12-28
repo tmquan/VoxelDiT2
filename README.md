@@ -70,7 +70,7 @@ python scripts/train.py fit -c configs/iso4nm_cpt.yaml --check
 
 The check validates the local weights, checks split membership, samples a
 usable training crop from every source and replays all fixed validation crops.
-For the default run, confirm 17 training volumes, 6 validation volumes and
+For the default run, confirm 18 training volumes, 7 validation volumes and
 8 visible CUDA devices before continuing.
 
 ### Automatic sanity check
@@ -211,9 +211,9 @@ torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
 The reload override enables worker reuse with older saved configs. Changing
 the worker count on resume keeps crop order fixed by optimizer step and rank.
 
-Use the saved config to resume a run started before FIB-SEM was added.
-To train on all four datasets, start a fresh fit with `configs/iso4nm_cpt.yaml`
-and an empty directory such as `--trainer.default_root_dir=outputs/cpt_fibsem`.
+Resume older runs with their saved config. To include both mouse and fly FIB-SEM
+in a run that previously used only mouse, start a fresh fit with `configs/iso4nm_cpt.yaml`
+and an empty directory such as `--trainer.default_root_dir=outputs/cpt_mouse_fly`.
 
 The original initializer is not read on resume. Missing checkpoints, changed
 model or sampling settings, world size, precision or clipping, incomplete AdamW
@@ -286,8 +286,9 @@ the status log, not TensorBoard.
 
 All arrays and pitch tuples are **ZYX**. The loader samples uint8 `main` HDF5
 crops equally across SNEMI3D/Kasthuri, CREMI3D, MICrONS and FIB-SEM.
-See [dataset splits](docs/DATASETS.md#inputs-for-continued-pretraining) for the
-held-out volumes and the spatial split of the mouse cortex. Input files are read-only. Intensities
+Within FIB-SEM, training chooses mouse cortex or fly fan-shaped body with equal
+probability. Validation uses four fixed crops from each [held-out region](docs/DATASETS.md#fib-sem-splits).
+Input files are read-only. Intensities
 outside `.h5.norm.json` bounds are clipped; without a sidecar the range is
 0–255. `--check` reports clipping on a center sample, not the whole volume.
 

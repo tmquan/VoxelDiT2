@@ -87,8 +87,10 @@ data:
         - 4
         - 4
         - 4
-      # Virtual views of the same acquisition, separated by 512 unused Z sections.
+      # Each acquisition has a 512-section Z gap between its two virtual views.
       train:
         - jrc_mus-cortex-3/train.h5
+        - jrc_fly-fsb-1/train.h5
       val:
         - jrc_mus-cortex-3/val.h5
+        - jrc_fly-fsb-1/val.h5

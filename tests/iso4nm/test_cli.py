@@ -8,7 +8,7 @@ import pytest
 import torch
 import yaml
 
-from scripts.split_fibsem import split_cortex
+from scripts.split_fibsem import split_fibsem
 from voxeldit2.iso4nm.datasets import CPTDataModule
 from voxeldit2.iso4nm.modules import VoxelDiT2CPTModule
 from voxeldit2.iso4nm.transforms import native_shape
@@ -125,25 +125,43 @@ def test_isotropic_grids_and_patch_counts(overrides, side, token_counts, batch_s
 
 
 def test_fibsem_config_uses_disjoint_virtual_views(tmp_path):
-    folder = tmp_path / "FIB-SEM" / "jrc_mus-cortex-3"
-    folder.mkdir(parents=True)
-    path = folder / "jrc_mus-cortex-3.h5"
-    with h5py.File(path, "x") as f:
-        # Only allocate the chunks containing split-boundary sentinels.
-        main = f.create_dataset("main", (5910, 6395, 6351), "u1", chunks=(32, 32, 32))
-        main.attrs["resolution_zyx_nm"] = (4, 4, 4)
-        main[[0, 4607, 4608, 5119, 5120, 5909], 0, 0] = [11, 12, 13, 14, 15, 16]
-    split_cortex(path)
+    sources = {
+        "jrc_mus-cortex-3": ("jrc_mus-cortex-3.h5", (5910, 6395, 6351)),
+        "jrc_fly-fsb-1": ("jrc_fly-fsb-1_center_6144.h5", (6144, 6144, 6144)),
+    }
+    for name, (filename, shape) in sources.items():
+        folder = tmp_path / "FIB-SEM" / name
+        folder.mkdir(parents=True)
+        with h5py.File(folder / filename, "x") as f:
+            # Only allocate the chunks containing split-boundary sentinels.
+            main = f.create_dataset("main", shape, "u1", chunks=(32, 32, 32))
+            main.attrs["resolution_zyx_nm"] = (4, 4, 4)
+            if name == "jrc_fly-fsb-1":
+                main.attrs["cropped_region_offset_zyx"] = (2566, 3978, 2628)
+                main.attrs["cropped_region_shape_zyx"] = shape
+                main.attrs["origin_zyx_nm"] = (10264, 15912, 10512)
+            main[[0, 4607, 4608, 5119, 5120, shape[0] - 1], 0, 0] = [11, 12, 13, 14, 15, 16]
+        split_fibsem(folder)
+
     spec = yaml.safe_load(Path(CONFIG).read_text())["data"]["datasets"]["FIB-SEM"]
     data = CPTDataModule(str(tmp_path), {"FIB-SEM": spec}, crop=480, seed=42)
     data.setup("fit")
-    for dataset, depth, bounds in ((data.train_set, 4608, [11, 12]), (data.val_set, 790, [15, 16])):
-        (name,) = dataset.manifest
-        with h5py.File(tmp_path / name, "r") as f:
-            view = f["main"]
-            assert view.is_virtual and view.id.get_storage_size() == 0
-            assert view.shape == (depth, 6395, 6351)
-            assert view[[0, depth - 1], 0, 0].tolist() == bounds
+    for split, dataset in (("train", data.train_set), ("val", data.val_set)):
+        assert set(dataset.manifest) == {f"FIB-SEM/{name}/{split}.h5" for name in sources}
+        for name, (_, shape) in sources.items():
+            start, stop = (0, 4608) if split == "train" else (5120, shape[0])
+            with h5py.File(tmp_path / "FIB-SEM" / name / f"{split}.h5", "r") as f:
+                view = f["main"]
+                assert view.is_virtual and view.id.get_storage_size() == 0
+                assert view.shape == (stop - start, *shape[1:])
+                assert tuple(view.attrs["source_z_range"]) == (start, stop)
+                bounds = [11, 12] if split == "train" else [15, 16]
+                assert view[[0, len(view) - 1], 0, 0].tolist() == bounds
+                if name == "jrc_fly-fsb-1":
+                    offset = (2566 + start, 3978, 2628)
+                    assert tuple(view.attrs["cropped_region_offset_zyx"]) == offset
+                    assert tuple(view.attrs["cropped_region_shape_zyx"]) == view.shape
+                    assert tuple(view.attrs["origin_zyx_nm"]) == tuple(v * 4 for v in offset)
 
 
 @pytest.mark.parametrize("split", ["train", "val"])

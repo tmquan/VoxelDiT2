@@ -13,8 +13,8 @@ Only raw images are used:
   and padded C+.
 - `MICRONS/` (40, 8, 8 nm): train on eleven listed volumes; hold out
   `x70000_y90000` for validation.
-- `FIB-SEM/` (4, 4, 4 nm): use [separate Z regions](#fib-sem-cortex) of the
-  Janelia mouse cortex as training and validation targets.
+- `FIB-SEM/` (4, 4, 4 nm): use [separate Z regions](#fib-sem-splits) of the
+  Janelia mouse cortex and fly fan-shaped body as training and validation targets.
 
 Each HDF5 file must contain a nonempty uint8 `main[Z,Y,X]` image. Spacings
 are in **ZYX** order. `resolution_zyx_nm` and `voxel_size_nm_zyx`, if present,
@@ -38,29 +38,33 @@ The [source inventory](DATASETS.csv) includes additional images and annotation
 metadata in **XYZ** order. Its source splits are not the CPT split. The notes
 below document tissue overlap and optional labels, not extra training inputs.
 
-## FIB-SEM cortex
+## FIB-SEM splits
 
-The [Janelia mouse cerebral cortex](https://doi.org/10.25378/janelia.28754702)
-(`jrc_mus-cortex-3`, CellMap Project Team et al., CC BY 4.0) uses the full
-`recon-1/em/fibsem-int16/s0` grid. The local `jrc_mus-cortex-3.h5` contains
-only the contrast-inverted uint8 `main` image, shape 5910 × 6395 × 6351 ZYX.
-Source zero remains zero; the source window 872–1330 maps linearly to 255–1
-with clipping. The HDF5 attributes record the conversion and source.
+The two sources under `data/FIB-SEM/` contain contrast-inverted uint8 `main`
+images at native 4 nm spacing. Each source window maps linearly to 255–1
+with clipping; source zero remains zero.
 
-Keep these files together in `data/FIB-SEM/jrc_mus-cortex-3/`:
+- [Mouse cerebral cortex](https://doi.org/10.25378/janelia.28754702) (CellMap
+  Project Team et al., CC BY 4.0): `jrc_mus-cortex-3/jrc_mus-cortex-3.h5`
+  contains the full 5910 × 6395 × 6351 `recon-1/em/fibsem-int16/s0` grid.
+  Intensity window: 872–1330.
+- [Fly fan-shaped body](https://doi.org/10.25378/janelia.13114529) (Xu et al.,
+  CC BY 4.0): `jrc_fly-fsb-1/jrc_fly-fsb-1_center_6144.h5` contains the central
+  6144³ crop of `recon-1/em/fibsem-uint16/s0`, starting at ZYX voxel
+  `(2566, 3978, 2628)`. Intensity window: 1724–4671.
 
-- `jrc_mus-cortex-3.h5`: the full image.
-- `train.h5`: virtual view of sections `[0, 4608)`.
-- `val.h5`: virtual view of sections `[5120, 5910)`.
+Each acquisition uses local Z sections `[0, 4608)` for `train.h5` and
+`[5120, depth)` for `val.h5` (790 mouse sections and 1024 fly sections).
+The 512 intervening sections (2.048 µm) are unused. These are spatial
+holdouts within each acquisition, not independent specimens.
 
-The views reference the image by relative path and store no extra voxels.
-The 512 intervening sections (2.048 µm) are unused. This tests a held-out
-region of the same acquisition, not an independent specimen.
-
-If only the full HDF5 is present, create both views once from the project root:
+Keep each pair of virtual views beside its source. They reference it by
+relative path and store no extra voxels. Run the corresponding command once
+per acquisition missing its views; existing files are never overwritten:
 
 ```bash
-PYTHONPATH="$(pwd)" python scripts/split_fibsem.py
+PYTHONPATH="$(pwd)" python scripts/split_fibsem.py jrc_mus-cortex-3
+PYTHONPATH="$(pwd)" python scripts/split_fibsem.py jrc_fly-fsb-1
 ```
 
 ## Section defects
