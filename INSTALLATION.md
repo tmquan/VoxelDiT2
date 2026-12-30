@@ -13,8 +13,8 @@ The output filesystem must support file locking and hard links.
 
 Skip `conda create` if `voxel` already exists. Install the CUDA build separately
 so the CUDA wheel index does not select versions of unrelated packages.
-For an existing environment, rerun the requirements install to pick up
-`jsonargparse[signatures]`, required by LightningCLI, and Rich for progress bars.
+For an existing environment, rerun the requirements install. Joint SFT uses
+`connected-components-3d` and SciPy for label targets in the CPU workers.
 Building `h5py` from source needs HDF5, a C compiler and `pkg-config`.
 
 ```bash
@@ -54,6 +54,11 @@ The loader expects a PyTorch `state_dict` with `ema_denoiser.*` tensors.
 It adapts the RGB input and output weights to grayscale voxel patches and
 checks the transformer weights strictly. It never downloads a model.
 
+For [joint SFT](README.md#joint-fine-tuning-sft), supply the
+[paired labels](docs/DATASETS.md#sft-label-pairs) and a native reconstruction
+checkpoint at `outputs/cpt_lightning/best.ckpt`. No PixelDiT2 file is needed.
+The SFT config uses a separate `outputs/sft_lightning` directory.
+
 `--model.init=null` explicitly requests random weights for a new fit.
 New fits require a missing or empty `--trainer.default_root_dir` (default
 `outputs/cpt_lightning`). Resume with `fit --ckpt_path outputs/cpt_lightning/last.ckpt`
@@ -69,11 +74,13 @@ Run one of these checks. Use the same overrides when launching training.
 python -m voxeldit2.train fit -c configs/iso4nm_cpt.yaml --check
 python -m voxeldit2.train fit -c configs/iso4nm_cpt.yaml --check \
   --data.data_root=/path/to/data --model.init=/path/to/model.ckpt
+python -m voxeldit2.train fit -c configs/iso4nm_sft.yaml --check
 ```
 
 The default check should report 18 training and 7 validation volumes. It
 checks weight shapes, volume headers, file identity across splits and
-normalization. It uses the training crop filter on each source and reads
+normalization. SFT additionally checks 13 training and 4 validation pairs.
+It uses the training crop filter on each source and reads
 the same 32 validation crops as the default run. It reports visible CUDA
 devices without starting a GPU step or writing a checkpoint.
 Training also runs a [Lightning sanity check](README.md#automatic-sanity-check)

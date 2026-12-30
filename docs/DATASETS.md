@@ -4,7 +4,8 @@
 
 The `data.datasets` section of the [training configuration](../configs/iso4nm_cpt.yaml)
 defines the split. Each group is a subdirectory under `data.data_root`.
-Only raw images are used:
+Only raw images are used for CPT. [SFT](#sft-label-pairs) adds supervision on the
+same splits:
 
 - `SNEMI3D/` (30, 6, 6 nm): train on the large contrast-corrected Kasthuri
   crop, excluding any crop touching sections `[1049, 1305)`. Validate on
@@ -16,7 +17,7 @@ Only raw images are used:
 - `FIB-SEM/` (4, 4, 4 nm): use [separate Z regions](#fib-sem-splits) of the
   Janelia mouse cortex and fly fan-shaped body as training and validation targets.
 
-Each HDF5 file must contain a nonempty uint8 `main[Z,Y,X]` image. Spacings
+Each EM file must contain a nonempty uint8 `main[Z,Y,X]` image. Spacings
 are in **ZYX** order. `resolution_zyx_nm` and `voxel_size_nm_zyx`, if present,
 must agree with the configuration. For `raw.h5`, an optional `raw.h5.norm.json`
 containing `{"min": 0, "max": 255}` sets the intensity range. Narrower ranges
@@ -37,6 +38,47 @@ A crop needs more than 70% nonzero voxels and a raw standard deviation above
 The [source inventory](DATASETS.csv) includes additional images and annotation
 metadata in **XYZ** order. Its source splits are not the CPT split. The notes
 below document tissue overlap and optional labels, not extra training inputs.
+
+## SFT label pairs
+
+[iso4nm_sft.yaml](../configs/iso4nm_sft.yaml) names each `raw` and `label`
+file under `data.label_pairs`, relative to `data.data_root`. Labels must be
+integer instance IDs in `main[Z,Y,X]`, registered to their native EM volume.
+The loader checks shape, available registration attributes and file aliases.
+`--check` reports sampled support separately for each head. When registration
+attributes are missing, ensure alignment before adding the pair.
+
+- **Train (13 pairs):** CREMI A/B and eleven MICrONS volumes. The local
+  `_v1300_segmentation.h5` files contain supplied annotations, not independently
+  verified ground truth. The source inventory predates some of these pairs.
+- **Validate (4 pairs):** CREMI C, MICrONS `x70000_y90000_z17000`, and
+  SNEMI AC3/AC4 contrast-corrected images. Do not add the duplicate SNEMI
+  training image of AC4 to this split.
+- Both FIB-SEM sources, CREMI plus volumes and the large unlabeled Kasthuri
+  image contribute only reconstruction loss. Labels are never model inputs.
+
+For a paired crop, the CPU loader screens the image and reads labels only for
+the accepted location, with a 128 nm halo rounded up per axis and clipped at
+volume and split limits. It applies the same permutations, flips and rotations
+to EM, masks and both targets. It transfers compact native targets, without
+storing full-volume target maps. Instance IDs never pass through floating point.
+
+**Membrane boundary** marks both sides of a transition between known IDs
+along any of the six face neighbors. Negative IDs and unsigned all-ones
+sentinels are unknown. Zero is background for SNEMI (`zero_is_background: true`)
+and unknown for CREMI and MICrONS. Unknown IDs and their adjacent interfaces
+are excluded, not treated as negative examples.
+
+**Soft distance to boundary** uses Euclidean distance in nanometres, divided
+by the maximum supported distance of each visible six-connected component of
+each nonzero ID before trimming the halo. Its scale is local to the crop and
+halo. Background scores zero. Unknown nearest interfaces and components
+without a positive maximum are excluded from medial supervision. Neither
+head treats the crop faces as membranes.
+
+Both losses exclude incomplete native cells, black EM and real defects.
+Synthetic input gaps leave the original labels supervised. The validation
+metrics measure agreement at the native annotation spacing, not 4 nm axial accuracy.
 
 ## FIB-SEM splits
 

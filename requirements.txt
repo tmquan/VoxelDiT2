@@ -6,6 +6,8 @@ torchmetrics==1.9.0
 einops==0.8.2
 numpy==2.5.5
 h5py==3.16.0
+connected-components-3d==4.1.1
+scipy==1.18.1
 tensorboard==2.21.0
 pillow==13.0.0
 tqdm==4.70.1

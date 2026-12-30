@@ -1,4 +1,4 @@
-"""Voxel-space continued pretraining with Lightning automatic optimization."""
+"""Voxel-space reconstruction and joint fine-tuning with Lightning automatic optimization."""
 
 import math
 
@@ -9,11 +9,11 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from ..callbacks import CPTLogging
 from ..callbacks.checkpoint import BestCheckpoint, CheckpointIntegrity
-from ..losses import flow_loss
-from ..metrics import MONITOR, VALIDATION_KEYS, evaluate_view
-from ..models import VoxelDiT2, load_pixeldit2, validate_crop
+from ..losses import SegmentationStats, flow_loss, segmentation_loss
+from ..metrics import MONITOR, SFT_MONITOR, VALIDATION_KEYS, evaluate_view
+from ..models import VoxelDiT2, load_cpt, load_pixeldit2, validate_crop
 from ..transforms import target_validity
-from ..transforms.preview import capture_panel
+from ..transforms.preview import capture_panel, capture_segmentation
 
 PRECISIONS = ("32-true", "bf16-mixed")
 
@@ -44,6 +44,9 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         rotation_every: int = 4,
         rotation_weight: float = 0.01,
         val_diffusion_steps: int = 1,
+        segmentation: bool = False,
+        boundary_weight: float = 0.002,
+        medial_weight: float = 0.005,
     ):
         super().__init__()
         validate_crop(crop, patch, ar)
@@ -57,14 +60,19 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             raise ValueError("rotation_weight must be finite and nonnegative")
         if rotation_every < 1 or val_diffusion_steps < 1:
             raise ValueError("rotation_every and val_diffusion_steps must be positive")
-        self.save_hyperparameters(logger=False)
-        self.model = VoxelDiT2(patch, width, depth, heads, ar, checkpointing)
+        if any(not math.isfinite(w) or w < 0 for w in (boundary_weight, medial_weight)):
+            raise ValueError("Segmentation weights must be finite and nonnegative")
+        # Keep the exact saved hyperparameter contract for reconstruction-only checkpoints.
+        ignore = [] if segmentation else ["segmentation", "boundary_weight", "medial_weight"]
+        self.save_hyperparameters(ignore=ignore, logger=False)
+        self.model = VoxelDiT2(patch, width, depth, heads, ar, checkpointing, segmentation)
         self.schedule_steps = None
         self._initialized = False
         self._previewed = set()
+        self._seg_previewed = set()
 
-    def forward(self, x, t, spacing):
-        return self.model(x, t, spacing)
+    def forward(self, x, t, spacing, *, return_segmentation=False):
+        return self.model(x, t, spacing, return_segmentation=return_segmentation)
 
     def configure_callbacks(self):
         return [CheckpointIntegrity()]
@@ -77,15 +85,24 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             raise ValueError(f"CPT supports only {PRECISIONS}")
         if stage == "fit" and self.trainer.accumulate_grad_batches != 1:
             raise ValueError("CPT requires one optimizer step per batch")
+        if self.trainer.datamodule is not None:
+            self.check_supervision(self.trainer.datamodule)
         # A plain Trainer logs each sampled step; the CLI reports window means instead.
         self._interval_logging = any(isinstance(cb, CPTLogging) for cb in self.trainer.callbacks)
 
+    def check_supervision(self, data):
+        if bool(self.model.segmentation_heads) != bool(data.hparams.get("label_pairs")):
+            raise ValueError("Enable model.segmentation and supply data.label_pairs together")
+
+    def initialize_weights(self):
+        if self.hparams.init is None:
+            return "scratch"
+        loader = load_cpt if self.model.segmentation_heads else load_pixeldit2
+        return loader(self.model, self.hparams.init)
+
     def on_fit_start(self):
         if not self._initialized and not self.trainer.ckpt_path:
-            source = "scratch"
-            if self.hparams.init is not None:
-                source = load_pixeldit2(self.model, self.hparams.init)
-            self.print(f"Initialization: {source}", flush=True)
+            self.print(f"Initialization: {self.initialize_weights()}", flush=True)
             self._initialized = True
 
     def configure_optimizers(self):
@@ -110,16 +127,46 @@ class VoxelDiT2CPTModule(pl.LightningModule):
 
     def on_train_epoch_start(self):
         self._previewed.clear()
+        self._seg_previewed.clear()
 
     def on_train_batch_end(self, outputs, batch, batch_idx):
         # Let Lightning run validation even when max_steps ends a partial interval.
         if self.global_step == self.trainer.max_steps:
             self.trainer.should_stop = True
 
+    def _segmentation(self, crop, logits, valid, *, preview):
+        panel = None
+
+        def capture(fine, native, target, keep):
+            nonlocal panel
+            panel = capture_segmentation(crop.raw, crop.spacing, fine, native, target, keep)
+
+        show = (
+            preview and self._interval_logging and not self.trainer.sanity_checking and self.logger
+        )
+        stats = segmentation_loss(
+            logits, crop.targets, crop.spacing, valid, on_prediction=capture if show else None
+        )
+        return stats, panel
+
+    def _joint_loss(self, reconstruction, local):
+        totals = self.trainer.strategy.reduce(local.detached(), reduce_op="sum")
+        global_stats = SegmentationStats(*totals)
+        # DDP averages gradients over all ranks, including those with no annotations.
+        boundary, medial = local.losses * self.trainer.world_size / global_stats.counts.clamp_min(1)
+        loss = (
+            reconstruction
+            + self.hparams.boundary_weight * boundary
+            + self.hparams.medial_weight * medial
+        )
+        metrics = global_stats.metrics("train")
+        metrics["train/reconstruction_loss"] = reconstruction.detach()
+        return loss, metrics
+
     def training_step(self, batch, batch_idx):
         hp, step = self.hparams, self.global_step + 1
         supervised = target_validity(batch.raw, batch.valid)
-        preview = None
+        preview = seg_preview = None
 
         def capture(x1, state, pred, t, dropped):
             nonlocal preview
@@ -145,7 +192,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         )
         probe, remainder = divmod(step, hp.rotation_every)
         weight = hp.rotation_weight if remainder == 0 else 0
-        loss, mae, seam, rotation, dropped = flow_loss(
+        result = flow_loss(
             self.model,
             batch.raw,
             batch.spacing,
@@ -159,7 +206,21 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             rotation_weight=weight,
             rotation_plane=probe - 1,
             on_prediction=capture if want_preview else None,
+            return_segmentation=batch.targets is not None,
         )
+        if batch.targets is not None:
+            result, logits = result
+            local, seg_preview = self._segmentation(
+                batch, logits, supervised, preview=batch.name not in self._seg_previewed
+            )
+            if seg_preview is not None:
+                self._seg_previewed.add(batch.name)
+        elif self.model.segmentation_heads:
+            local = SegmentationStats.unpaired(self.model.segmentation_heads)
+        loss, mae, seam, rotation, dropped = result
+        metrics = {}
+        if self.model.segmentation_heads:
+            loss, metrics = self._joint_loss(loss, local)
         ok = self.trainer.strategy.reduce(torch.isfinite(loss.detach()).int(), reduce_op="min")
         if not ok.item():
             raise FloatingPointError(f"Non-finite loss at step {step}")
@@ -172,14 +233,16 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             logger=False,
             batch_size=len(batch.raw),
         )
-        metrics = {
-            "train/loss": loss.detach(),
-            "train/native_mae": mae,
-            "train/seam": seam,
-            "train/section_dropout_fraction": dropped,
-            "train/invalid_fraction": (~supervised).float().mean(),
-            "train/lr": lr,
-        }
+        metrics.update(
+            {
+                "train/loss": loss.detach(),
+                "train/native_mae": mae,
+                "train/seam": seam,
+                "train/section_dropout_fraction": dropped,
+                "train/invalid_fraction": (~supervised).float().mean(),
+                "train/lr": lr,
+            }
+        )
         if weight:
             metrics["train/rotation_mae"] = rotation
         self.log_dict(
@@ -190,16 +253,22 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             sync_dist=True,
             batch_size=len(batch.raw),
         )
-        return {"loss": loss, "metrics": metrics, "preview": preview}
+        return {"loss": loss, "metrics": metrics, "preview": preview, "seg_preview": seg_preview}
+
+    def on_validation_epoch_start(self):
+        if self.model.segmentation_heads:
+            self._val_segmentation = torch.zeros(3, 2, device=self.device)
 
     def validation_step(self, batch, batch_idx):
         """Each rank contributes its own views, including an empty shard when needed."""
         name, count, views = batch
         scores = torch.zeros(len(VALIDATION_KEYS), device=self.device)
+        if self.model.segmentation_heads:
+            segmentation = torch.zeros_like(self._val_segmentation)
         steps = self.hparams.val_diffusion_steps
-        preview = None
+        preview = seg_preview = None
         for view, crop in views:
-            metrics, x1, corrected = evaluate_view(
+            result = evaluate_view(
                 self.model,
                 crop.raw,
                 crop.spacing,
@@ -208,7 +277,18 @@ class VoxelDiT2CPTModule(pl.LightningModule):
                 side=self.hparams.crop,
                 steps=steps,
                 view=view,
+                return_segmentation=crop.targets is not None,
             )
+            if crop.targets is not None:
+                result, logits = result
+                stats, panel = self._segmentation(
+                    crop, logits, target_validity(crop.raw, crop.valid), preview=seg_preview is None
+                )
+                if panel is not None:
+                    seg_preview = panel
+                segmentation += stats.detached()
+                del logits
+            metrics, x1, corrected = result
             scores += torch.stack([metrics[k] for k in VALIDATION_KEYS])
             if view == 0 and not self.trainer.sanity_checking and self.logger:
                 preview = capture_panel(
@@ -220,8 +300,14 @@ class VoxelDiT2CPTModule(pl.LightningModule):
                     steps=steps,
                     valid=target_validity(crop.raw, crop.valid),
                 )
-            del x1, corrected
-        ok = self.trainer.strategy.reduce(torch.isfinite(scores).all().int(), reduce_op="min")
+            del result, x1, corrected
+        finite = torch.isfinite(scores).all()
+        if self.model.segmentation_heads:
+            # Even ranks with no local labeled view must take part in this reduction.
+            totals = self.trainer.strategy.reduce(segmentation, reduce_op="sum")
+            self._val_segmentation += totals
+            finite &= torch.isfinite(totals).all()
+        ok = self.trainer.strategy.reduce(finite.int(), reduce_op="min")
         if not ok.item():
             raise FloatingPointError(
                 f"Non-finite validation metrics for {name} at step {self.global_step}"
@@ -233,6 +319,8 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         # Each validation batch represents one dataset regardless of its view count.
         metrics = {f"val/{name}/{key}": value for key, value in scores.items()}
         metrics[MONITOR] = scores["corrected/mae"]
+        if self.model.segmentation_heads:
+            metrics.update(SegmentationStats(*totals).metrics(f"val/{name}"))
         if self.logger:
             metrics["step"] = self.global_step
         self.log_dict(
@@ -243,7 +331,17 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             sync_dist=True,
             logger=bool(self.logger),
         )
-        return {"preview": preview}
+        return {"preview": preview, "seg_preview": seg_preview}
+
+    def on_validation_epoch_end(self):
+        if not self.model.segmentation_heads or self.trainer.sanity_checking:
+            return
+        stats = SegmentationStats(*self._val_segmentation)
+        if not stats.counts.all():
+            raise ValueError("Validation requires supported boundary and medial targets")
+        metrics = stats.metrics("val")
+        metrics[SFT_MONITOR] = (stats.losses / stats.counts).mean()
+        self.log_dict(metrics, on_epoch=True, sync_dist=True, logger=bool(self.logger))
 
     def on_save_checkpoint(self, checkpoint):
         checkpoint["schedule_steps"] = self.schedule_steps
@@ -257,9 +355,11 @@ class VoxelDiT2CPTModule(pl.LightningModule):
     def on_load_checkpoint(self, checkpoint):
         self._initialized = True
         saved = checkpoint["hyper_parameters"]
+        if saved.get("segmentation", False) != bool(self.model.segmentation_heads):
+            raise ValueError("Resume config changed: segmentation")
         for key, value in self.hparams.items():
-            if key != "init" and saved[key] != value:
-                raise ValueError(f"Resume config changed: {key}={saved[key]}")
+            if key != "init" and saved.get(key) != value:
+                raise ValueError(f"Resume config changed: {key}={saved.get(key)}")
         self.hparams.init = saved["init"]
         self.schedule_steps = checkpoint["schedule_steps"]
         if type(self.schedule_steps) is not int or self.schedule_steps < 1:

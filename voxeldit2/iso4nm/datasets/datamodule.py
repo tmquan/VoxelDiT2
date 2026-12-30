@@ -40,9 +40,9 @@ def _prefetch(batches, crops, stream):
             batch, event = ready
             consumer = torch.cuda.current_stream(stream.device)
             consumer.wait_event(event)
-            batch.crop.raw.record_stream(consumer)
-            if batch.crop.valid is not None:
-                batch.crop.valid.record_stream(consumer)
+            for tensor in (batch.crop.raw, batch.crop.valid, batch.crop.targets):
+                if tensor is not None:
+                    tensor.record_stream(consumer)
             yield batch
 
 
@@ -111,6 +111,7 @@ class CPTDataModule(pl.LightningDataModule):
         batch_size: int = 2,
         workers: int = 16,
         steps_per_epoch: int = 500,
+        label_pairs: list[dict[str, str]] | None = None,
     ):
         super().__init__()
         validate_grid(crop)
@@ -123,7 +124,7 @@ class CPTDataModule(pl.LightningDataModule):
         self.save_hyperparameters(logger=False)
 
     def setup(self, stage):
-        # The four fixed 480³ views per rank on eight GPUs fit even with dense masks.
+        # Cache fixed views within a per-rank budget, including any native targets.
         self._val_cache = {}
         self._val_bytes_left = 256 * 2**20 if stage == "fit" else 0
         if stage == "fit":
@@ -167,8 +168,8 @@ class CPTDataModule(pl.LightningDataModule):
         batch = self._val_cache.get(index)
         if batch is None:
             batch = self.val_set.prepare(self.val_set.read_candidates(index), device)
-            mask = batch.crop.valid
-            size = batch.crop.raw.nbytes + (mask.nbytes if mask is not None else 0)
+            tensors = (batch.crop.raw, batch.crop.valid, batch.crop.targets)
+            size = sum(t.nbytes for t in tensors if t is not None)
             if size <= self._val_bytes_left:
                 self._val_cache[index] = batch
                 self._val_bytes_left -= size

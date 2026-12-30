@@ -1,9 +1,51 @@
-"""Import the single-stream DiT from a local PixelDiT2-H/16 EMA checkpoint."""
+"""Weights-only initialization for reconstruction CPT and joint fine-tuning."""
 
 from pathlib import Path
 
 import torch
 from einops import reduce, repeat
+
+
+def load_cpt(model, source):
+    """Start SFT from a reconstruction checkpoint, never its optimizer or loop state."""
+    source = Path(source).expanduser()
+    if not source.is_file():
+        raise FileNotFoundError(f"Missing CPT initializer: {source}")
+    ckpt = torch.load(source, weights_only=True, map_location="cpu", mmap=True)
+    hp = ckpt.get("hyper_parameters", {})
+    if "pytorch-lightning_version" not in ckpt or hp.get("segmentation", False):
+        raise ValueError(f"{source}: expected a native reconstruction-only CPT checkpoint")
+    # A different crop size is fine: the learned patch projection is independent of it.
+    for key, value in {
+        "patch": model.patch,
+        "width": model.embed.out_features,
+        "depth": len(model.patch_blocks),
+        "heads": model.embed.out_features // model.head_dim,
+        "ar": model.ar,
+    }.items():
+        if hp.get(key) != value:
+            raise ValueError(f"Incompatible CPT architecture: {key}={hp.get(key)}")
+
+    state = model.state_dict()
+    weights = ckpt.get("state_dict", {})
+    for key, param in state.items():
+        if key.startswith("segmentation_heads."):
+            continue
+        weight = weights.pop(f"model.{key}", None)
+        if (
+            not torch.is_tensor(weight)
+            or weight.shape != param.shape
+            or not weight.is_floating_point()
+        ):
+            raise ValueError(f"Missing or incompatible CPT weight: {key}")
+        if not torch.isfinite(weight).all():
+            raise ValueError(f"Non-finite CPT weight: {key}")
+        state[key] = weight
+    if weights:
+        raise ValueError(f"Unexpected CPT weights: {list(weights)[:3]}")
+    if not model.embed.weight.is_meta:
+        model.load_state_dict(state, strict=True)
+    return source
 
 
 def load_pixeldit2(model, source):

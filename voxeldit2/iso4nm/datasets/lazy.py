@@ -1,7 +1,8 @@
-"""Lazy, raw-only HDF5 batches. Each batch shares a physical sampling grid."""
+"""Lazy HDF5 batches on a shared physical grid, with optional native instance targets."""
 
 import json
 from collections.abc import Sequence
+from contextlib import nullcontext
 from itertools import combinations, product
 from pathlib import Path
 from typing import NamedTuple
@@ -10,10 +11,12 @@ import h5py
 import numpy as np
 import torch
 from einops import rearrange
+from pytorch_lightning.utilities import move_data_to_device
 from torch.utils.data import Dataset
 
-from ..transforms import degraded_spacing, native_shape, validate_grid
+from ..transforms import degraded_spacing, native_shape, target_validity, validate_grid
 from .sections import screen_crop
+from .targets import label_metadata, label_paths, read_targets
 
 _FLIP_AXES = tuple(axes for n in range(4) for axes in combinations(range(3), n))
 
@@ -25,6 +28,7 @@ class CropBatch(NamedTuple):
     observed: Sequence[float]
     valid: torch.Tensor | None
     section_axes: Sequence[int]
+    targets: torch.Tensor | None = None  # native [B, boundary/medial, Z, Y, X]; -1 is ignored
 
 
 class Candidates(NamedTuple):
@@ -99,13 +103,13 @@ def _crop_limits(raw, shape, exclude_z):
     return starts, before, after, skip
 
 
-def _draw(raw, shape, rng, exclude_z):
+def _region(raw, shape, rng, exclude_z):
     starts, before, after, skip = _crop_limits(raw, shape, exclude_z)
     z = rng.integers(before + after)
     if z >= before:
         z += skip
     origin = (z, *rng.integers(starts[1:]))
-    return raw[tuple(slice(i, i + n) for i, n in zip(origin, shape, strict=True))]
+    return tuple(slice(i, i + n) for i, n in zip(origin, shape, strict=True))
 
 
 def _select(draw, low, validation_shape, source):
@@ -119,9 +123,31 @@ def _select(draw, low, validation_shape, source):
     raise ValueError(f"No usable nonblank tissue{requirement} found in {source}")
 
 
-def _crop(raw, shape, rng, exclude_z, *, low, validation_shape=None):
+def _crop(
+    raw,
+    shape,
+    rng,
+    exclude_z,
+    *,
+    low,
+    validation_shape=None,
+    labels=None,
+    spacing=None,
+    zero_is_background=False,
+):
+    region = None
+
+    def draw():
+        nonlocal region
+        region = _region(raw, shape, rng, exclude_z)
+        return raw[region]
+
     source = raw.file.filename if isinstance(raw, h5py.Dataset) else "volume"
-    return _select(lambda: _draw(raw, shape, rng, exclude_z), low, validation_shape, source)
+    sample = _select(draw, low, validation_shape, source)
+    if labels is None:
+        return sample
+    # Only the accepted draw incurs a label read and a distance transform.
+    return (*sample, *read_targets(labels, region, spacing, exclude_z, zero_is_background))
 
 
 def _orient_crops(crops, spacing, observed, rng):
@@ -144,7 +170,7 @@ def _orient_crops(crops, spacing, observed, rng):
         return np.flip(volume.transpose(axes), axis=flips)
 
     views, section_axes = [], []
-    for i, (image, valid) in enumerate(crops):
+    for i, crop in enumerate(crops):
         slot = i % len(variants)
         if slot == 0:
             rng.shuffle(variants)
@@ -155,8 +181,7 @@ def _orient_crops(crops, spacing, observed, rng):
             a, b = plane
             axes[a], axes[b] = axes[b], axes[a]
             flips = tuple(set(flips) ^ {a})
-        mask = None if valid is None else orient(valid, axes, flips)
-        views.append((orient(image, axes, flips), mask))
+        views.append(tuple(orient(v, axes, flips) if v is not None else None for v in crop))
         section_axes.append(axes.index(0))
     return views, spacing, observed, tuple(section_axes)
 
@@ -191,6 +216,8 @@ class Crops(Dataset):
         self.root = Path(cfg["data_root"]).expanduser()
         self.manifest = {}
         self.groups = []
+        pairs, label_ids = label_paths(self.root, cfg.get("label_pairs"))
+        unmatched = set(pairs)
         identities = {True: {}, False: {}}
         for name, spec in cfg["datasets"].items():
             root = self.root / name
@@ -204,6 +231,9 @@ class Crops(Dataset):
                 for path in paths:
                     stat = path.stat()
                     key = stat.st_dev, stat.st_ino
+                    if key in label_ids:
+                        raise ValueError(f"Label file cannot also be an input image: {path}")
+                    unmatched.discard(path)
                     other = identities[not is_train].get(key)
                     if other is not None:
                         raise ValueError(
@@ -226,14 +256,28 @@ class Crops(Dataset):
                         native_shape(self.side, spacing),
                         spec.get("exclude_z") if training else None,
                     )
-                    self.manifest[str(path.relative_to(self.root))] = {
+                    entry = {
                         "shape": raw.shape,
                         "spacing": spacing,
                         "bounds": intensity_range(path),
                     }
+                    if path in pairs:
+                        entry["label"] = label_metadata(
+                            self.root,
+                            pairs[path],
+                            raw,
+                            spacing,
+                            spec.get("zero_is_background", False),
+                        )
+                    self.manifest[str(path.relative_to(self.root))] = entry
             self.groups.append((name, spec, files))
         if not self.groups:
             raise ValueError("At least one dataset is required")
+        if unmatched:
+            raise ValueError(f"Label pair has no configured raw image: {sorted(unmatched)}")
+        if pairs and not any("label" in entry for entry in self.manifest.values()):
+            split = "training" if training else "validation"
+            raise ValueError(f"No paired images in {split} split")
 
     def validation_indices(self, group):
         views = max(8, len(self.groups[group][2]))
@@ -244,10 +288,23 @@ class Crops(Dataset):
         size = native_shape(self.side, entry["spacing"])
         exclude_z = spec.get("exclude_z") if self.training else None
         covered = None if self.training else native_shape(self.side, entry["spacing"], cover=False)
-        with h5py.File(path, "r") as f:
+        label = entry.get("label")
+        label_file = h5py.File(self.root / label["path"], "r") if label else nullcontext()
+        with label_file as lf, h5py.File(path, "r") as f:
             raw = f["main"]
+            labels = lf["main"] if lf is not None else None
             samples = [
-                _crop(raw, size, rng, exclude_z, low=entry["bounds"][0], validation_shape=covered)
+                _crop(
+                    raw,
+                    size,
+                    rng,
+                    exclude_z,
+                    low=entry["bounds"][0],
+                    validation_shape=covered,
+                    labels=labels,
+                    spacing=entry["spacing"],
+                    zero_is_background=spec.get("zero_is_background", False),
+                )
                 for _ in range(count)
             ]
         return samples, entry
@@ -255,13 +312,33 @@ class Crops(Dataset):
     def check_crops(self):
         """Probe every training source and replay the exact fixed validation views."""
         rng = np.random.default_rng(self.seed)
-        for group, (_, spec, files) in enumerate(self.groups):
+        coverage = {}
+        for group, (name, spec, files) in enumerate(self.groups):
             if self.training:
                 for path in files:
-                    self._samples(spec, path, rng, 1)
+                    samples, entry = self._samples(spec, path, rng, 1)
+                    if "label" in entry:
+                        batch = self._assemble(name, samples, entry, rng).normalized()
+                        coverage[path] = self._coverage(batch)
             else:
                 for index in self.validation_indices(group):
-                    self[index]
+                    batch = self[index]
+                    if batch.targets is not None:
+                        path = self._source(index)[1]
+                        coverage[path] = coverage.get(path, 0) + self._coverage(batch)
+        if coverage:
+            print(f"  {len(coverage)} paired images; supported native boundary / medial voxels:")
+            for path, counts in coverage.items():
+                print(f"  {path.relative_to(self.root)}: {counts[0]:,} / {counts[1]:,}")
+                if not counts[0]:
+                    raise ValueError(f"No labeled boundary support sampled for {path}")
+            if not any(counts[1] for counts in coverage.values()):
+                raise ValueError("No supported medial targets sampled in this split")
+
+    def _coverage(self, batch):
+        d, h, w = native_shape(self.side, batch.spacing, cover=False)
+        keep = (batch.targets >= 0) & target_validity(batch.raw, batch.valid)
+        return keep[..., :d, :h, :w].sum((0, 2, 3, 4))
 
     def _source(self, index):
         rng = np.random.default_rng([self.seed, int(self.training), index])
@@ -271,25 +348,33 @@ class Crops(Dataset):
         path = files[rng.integers(len(files)) if self.training else (index // n) % len(files)]
         return group, path, rng
 
-    def __getitem__(self, index):
-        group, path, rng = self._source(index)
+    def _read_batch(self, group, path, rng):
         name, spec, _ = self.groups[group]
         samples, entry = self._samples(spec, path, rng, self.batch)
-        return self._assemble(name, samples, entry, rng).normalized()
+        return self._assemble(name, samples, entry, rng)
+
+    def __getitem__(self, index):
+        return self._read_batch(*self._source(index)).normalized()
 
     def read_candidates(self, index):
-        """Workers only decode native uint8 data. Do not initialize CUDA in a worker."""
+        """Keep CPU-only label morphology in loader workers, including any crop retries."""
         group, path, rng = self._source(index)
         entry = self.manifest[str(path.relative_to(self.root))]
+        if "label" in entry:
+            return self._read_batch(group, path, rng)
         shape = native_shape(self.side, entry["spacing"])
         exclude = self.groups[group][1].get("exclude_z") if self.training else None
         with h5py.File(path, "r") as f:
             raw = f["main"]
-            images = [torch.from_numpy(_draw(raw, shape, rng, exclude)) for _ in range(self.batch)]
+            images = [
+                torch.from_numpy(raw[_region(raw, shape, rng, exclude)]) for _ in range(self.batch)
+            ]
         return Candidates(group, path, rng, images)
 
     def prepare(self, candidates, device):
         """Consume proposals in draw order, continuing the same RNG only for rejected crops."""
+        if isinstance(candidates, ByteBatch):
+            return move_data_to_device(candidates, torch.device(device))
         group, path, rng, images = candidates
         name, spec, _ = self.groups[group]
         entry = self.manifest[str(path.relative_to(self.root))]
@@ -301,7 +386,8 @@ class Crops(Dataset):
             pixels = next(pending, None)
             if pixels is None:
                 with h5py.File(path, "r") as f:
-                    pixels = torch.from_numpy(_draw(f["main"], images[0].shape, rng, exclude))
+                    raw = f["main"]
+                    pixels = torch.from_numpy(raw[_region(raw, images[0].shape, rng, exclude)])
             return pixels.to(device, non_blocking=True)
 
         samples = [_select(draw, entry["bounds"][0], covered, path) for _ in range(self.batch)]
@@ -316,11 +402,12 @@ class Crops(Dataset):
             )
         else:
             section_axes = (0,)
-        images, masks = zip(*samples, strict=True)
+        images, masks, *maps = zip(*samples, strict=True)
         valid = None
         template = next((m for m in masks if m is not None), None)
         if template is not None:
             ones = torch.ones_like if torch.is_tensor(template) else np.ones_like
             valid = _stack([ones(template) if m is None else m for m in masks])
-        crop = CropBatch(name, _stack(images), spacing, observed, valid, section_axes)
+        targets = torch.from_numpy(np.stack(maps, axis=1)) if maps else None
+        crop = CropBatch(name, _stack(images), spacing, observed, valid, section_axes, targets)
         return ByteBatch(crop, entry["bounds"])

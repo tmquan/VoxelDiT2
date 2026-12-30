@@ -12,13 +12,19 @@ from ..transforms import validate_grid
 from .layers import Block, head_width, rotary_grid
 
 
-def predict_clean(model, state, t, spacing):
+def predict_clean(model, state, t, spacing, *, return_segmentation=False):
     """Use the same bounded clean estimate for the loss and every reverse step."""
-    estimate = model(state, t, spacing)
+    if return_segmentation:
+        estimate, logits = model(state, t, spacing, return_segmentation=True)
+        if logits.shape != (len(state), 2, *state.shape[-3:]):
+            raise ValueError("Expected boundary and medial logits on the fine grid")
+    else:
+        estimate = model(state, t, spacing)
     if estimate.shape != state.shape:
         raise ValueError(f"Prediction shape {estimate.shape} must match the input {state.shape}")
     # Do not turn numerical failures into apparently valid black or white voxels.
-    return torch.where(torch.isfinite(estimate), estimate.clamp(0, 1), torch.nan)
+    clean = torch.where(torch.isfinite(estimate), estimate.clamp(0, 1), torch.nan)
+    return (clean, logits) if return_segmentation else clean
 
 
 def validate_crop(side, patch, ar):
@@ -32,9 +38,11 @@ def validate_crop(side, patch, ar):
 
 
 class VoxelDiT2(nn.Module):
-    """Predict unconstrained voxel intensities from [B,1,D,H,W] flow states."""
+    """Predict intensities and, optionally, two independent fine-grid segmentation logits."""
 
-    def __init__(self, patch, width, depth, heads, ar=False, checkpointing=False):
+    def __init__(
+        self, patch, width, depth, heads, ar=False, checkpointing=False, segmentation=False
+    ):
         super().__init__()
         if min(patch, depth) < 1:
             raise ValueError("Patch size and depth must be positive")
@@ -51,12 +59,16 @@ class VoxelDiT2(nn.Module):
         self.norm = nn.RMSNorm(width, eps=1e-6)
         self.mod = nn.Linear(width, 2 * width)
         self.out = nn.Linear(width, patch**3)
+        self.segmentation_heads = nn.ModuleDict()
+        if segmentation:
+            self.segmentation_heads["boundary"] = nn.Linear(width, patch**3)
+            self.segmentation_heads["medial"] = nn.Linear(width, patch**3)
         for layer in (self.geometry, self.mod, self.out):
             nn.init.zeros_(layer.weight)
             if layer.bias is not None:
                 nn.init.zeros_(layer.bias)
 
-    def _refine(self, x, time, spacing, factor):
+    def _refine(self, x, time, spacing, factor, *, return_segmentation=False):
         patch, side = self.patch, x.size(-1)
         pad = -side % patch
         # Complete partial coarse patches at the high edges without shifting the grid origin.
@@ -80,12 +92,24 @@ class VoxelDiT2(nn.Module):
                 tokens = block(tokens, condition, rotations)
         shift, scale = self.mod(F.silu(condition)).chunk(2, -1)
         patch_tokens = tokens[:, self.context.size(1) :]
-        delta = self.out(self.norm(patch_tokens) * (1 + scale) + shift)
-        delta = rearrange(delta, "b (z y x) (pz py px) -> b 1 (z pz) (y py) (x px)", **axes)
-        return x + 0.5 * delta[..., :side, :side, :side].float()
+        features = self.norm(patch_tokens) * (1 + scale) + shift
 
-    def forward(self, x, t, spacing):
-        """Accept a shared scalar time and ZYX pitch, or one of each per batch item."""
+        def readout(head):
+            volume = rearrange(
+                head(features), "b (z y x) (pz py px) -> b 1 (z pz) (y py) (x px)", **axes
+            )
+            return volume[..., :side, :side, :side]
+
+        reconstruction = x + 0.5 * readout(self.out).float()
+        if return_segmentation:
+            logits = torch.cat([readout(head) for head in self.segmentation_heads.values()], dim=1)
+            return reconstruction, logits
+        return reconstruction
+
+    def forward(self, x, t, spacing, *, return_segmentation=False):
+        """By default return only reconstruction; joint output adds [B, 2, Z, Y, X] logits."""
+        if return_segmentation and not self.segmentation_heads:
+            raise ValueError("Segmentation requires a model with both segmentation heads")
         if x.ndim != 5 or x.size(1) != 1 or len(set(x.shape[-3:])) != 1:
             raise ValueError("Expected single-channel cubes [batch, 1, z, y, x]")
         batch, side = x.size(0), x.size(-1)
@@ -114,7 +138,8 @@ class VoxelDiT2(nn.Module):
                 state = base + F.interpolate(
                     correction, scale_factor=2, mode="trilinear", align_corners=False
                 )
-            pred = self._refine(state, time, spacing, factor)
-            if factor != 1:
-                correction = pred - base
-        return pred
+            if factor == 1:
+                return self._refine(
+                    state, time, spacing, factor, return_segmentation=return_segmentation
+                )
+            correction = self._refine(state, time, spacing, factor) - base

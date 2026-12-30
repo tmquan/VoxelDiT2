@@ -42,11 +42,11 @@ class AtomicCheckpointIO(TorchCheckpointIO):
 class BestCheckpoint(ModelCheckpoint):
     """Rank only complete validation passes and preserve a newer on-disk best."""
 
-    def __init__(self, root):
+    def __init__(self, root, monitor=MONITOR):
         super().__init__(
             dirpath=root,
             filename="best",
-            monitor=MONITOR,
+            monitor=monitor,
             mode="min",
             save_top_k=1,
             save_weights_only=True,
@@ -65,7 +65,7 @@ class BestCheckpoint(ModelCheckpoint):
         if (
             saved.get(type(data).__qualname__) != data.state_dict()
             or saved.get("hyper_parameters") != dict(pl_module.hparams)
-            or state.get("monitor") != MONITOR
+            or state.get("monitor") != self.monitor
             or state.get("dirpath") != self.dirpath
             or score is None
             or not math.isfinite(score)
@@ -190,8 +190,8 @@ class CheckpointIntegrity(Callback):
         if data is not None:
             if type(data).__qualname__ not in checkpoint:
                 raise ValueError("Missing input manifest")
-            for key in ("datasets", "batch_size", "steps_per_epoch", "seed", "crop"):
-                if checkpoint["datamodule_hyper_parameters"][key] != data.hparams[key]:
+            for key in ("datasets", "label_pairs", "batch_size", "steps_per_epoch", "seed", "crop"):
+                if checkpoint["datamodule_hyper_parameters"].get(key) != data.hparams.get(key):
                     raise ValueError(f"Resume config changed: {key}")
         schedulers = checkpoint.get("lr_schedulers", [])
         if len(schedulers) != 1 or schedulers[0].get("last_epoch") != step:

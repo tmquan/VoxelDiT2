@@ -7,6 +7,11 @@
   the configuration and HDF5 attributes.
 - **CPT:** continued pretraining from existing weights on unlabeled raw images.
   Use `--model.init=null` on a fresh `fit` to train from scratch.
+- **SFT:** supervised fine-tuning of the reconstruction model with two additional
+  outputs trained on [paired native instance labels](DATASETS.md#sft-label-pairs).
+- **Membrane boundary:** both sides of a change in known instance ID along a voxel face.
+- **Medial score:** physical distance to the boundary normalized within each
+  visible connected component. It is a soft field, not a binary skeleton.
 - **AR:** coarse-to-fine refinement. The same transformer passes a correction
   from the 16 nm grid to 8 nm and then 4 nm.
 - **Native consistency:** error after projecting a prediction back to the
@@ -14,5 +19,5 @@
 
 An **instance** is a labeled object; a **skeleton** describes its centerlines.
 A **wire mesh** represents a surface using edges. A **Gaussian** can represent
-a spatial intensity distribution. None of these is an input label or output
-of the current [intensity reconstruction model](../README.md).
+a spatial intensity distribution. Neither reconstruction nor the two segmentation
+scores directly assigns instance IDs.

@@ -1,9 +1,10 @@
 """Compact, detached views of one prediction and its measured reference."""
 
 import torch
+import torch.nn.functional as F
 from einops import rearrange
 
-from .fine_grid import FINE
+from .fine_grid import FINE, native_shape
 
 
 def _midplanes(batch, side, spacing=FINE):
@@ -12,6 +13,11 @@ def _midplanes(batch, side, spacing=FINE):
     if tuple(spacing) == FINE:
         planes = [volume[mid], volume[:, mid], volume[:, :, mid]]
     else:
+        # Native loss maps omit partial cells. Pad their display and validity mask together.
+        shape = native_shape(side, spacing)
+        if volume.shape != shape:
+            dz, dy, dx = (n - m for n, m in zip(shape, volume.shape, strict=True))
+            volume = F.pad(volume, (0, dx, 0, dy, 0, dz))
         # Select the native cell containing each 4 nm centre, including fractional pitches.
         centres = torch.arange(side, device=volume.device, dtype=torch.float64) + 0.5
         z, y, x = ((centres * h / pitch).long() for h, pitch in zip(FINE, spacing, strict=True))
@@ -22,6 +28,31 @@ def _midplanes(batch, side, spacing=FINE):
         ]
     strip = rearrange(planes, "view h w -> h (view w)")
     return strip.float().clamp(0, 1).mul_(255).round_().byte().cpu()
+
+
+@torch.no_grad()
+def capture_segmentation(raw, spacing, fine, native, targets, keep):
+    """Retain only co-registered XY/XZ/YZ strips from a supported paired crop."""
+    supported = keep.flatten(2).any(2).sum(1)
+    i = supported.argmax().item()
+    if not supported[i]:
+        return None
+    side = fine.size(-1)
+    image = _midplanes(raw[i : i + 1], side, spacing)
+    strips = []
+    for channel in range(2):
+        crop = (slice(i, i + 1), slice(channel, channel + 1))
+        strips.append(
+            torch.stack(
+                [
+                    _midplanes(fine[crop], side),
+                    _midplanes(native[crop], side, spacing),
+                    _midplanes(targets[crop], side, spacing),
+                    _midplanes(keep[crop], side, spacing),
+                ]
+            )
+        )
+    return tuple(spacing), image, torch.stack(strips)
 
 
 @torch.no_grad()

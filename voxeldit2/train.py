@@ -1,4 +1,4 @@
-"""LightningCLI entry point for continued pretraining and held-out validation."""
+"""LightningCLI entry point for reconstruction CPT, joint SFT and validation."""
 
 import math
 import sys
@@ -20,17 +20,15 @@ from .iso4nm.callbacks.checkpoint import (
 )
 from .iso4nm.callbacks.tensorboard import CPTLogging
 from .iso4nm.datasets import CPTDataModule
-from .iso4nm.models import load_pixeldit2
+from .iso4nm.metrics import MONITOR, SFT_MONITOR
 from .iso4nm.modules import VoxelDiT2CPTModule
 from .iso4nm.modules.cpt import PRECISIONS
 
 
 def check_inputs(model, data):
     """Check shapes and real crops without constructing a Trainer or writing a run."""
-    if model.hparams.init is None:
-        print("Initialization: scratch")
-    else:
-        print(f"Local initializer: {load_pixeldit2(model.model, model.hparams.init)}")
+    model.check_supervision(data)
+    print(f"Initialization: {model.initialize_weights()}")
     data.check_inputs()
     print(f"CUDA devices: {torch.cuda.device_count()}")
 
@@ -168,7 +166,8 @@ class CPTCLI(LightningCLI):
                     and (cb.save_last or cb.filename in ("last", "best"))
                 ):
                     raise ValueError("CPT reserves last.ckpt and best.ckpt in the run directory")
-            callbacks.extend([BestCheckpoint(root), LastCheckpoint(cfg.save_every)])
+            monitor = SFT_MONITOR if self.model.hparams.get("segmentation") else MONITOR
+            callbacks.extend([BestCheckpoint(root, monitor), LastCheckpoint(cfg.save_every)])
         else:
             kwargs["enable_checkpointing"] = False
         plugins = cfg.trainer.plugins or []

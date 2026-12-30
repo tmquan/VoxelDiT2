@@ -1,18 +1,18 @@
 # VoxelDiT2
 
-Self-supervised electron microscopy (EM) reconstruction on a **4 nm isotropic
-output grid**. One 3D diffusion transformer predicts voxel intensity corrections.
-There is no separate encoder, decoder or segmentation head. Training and
-inference use local files only. See [installation](INSTALLATION.md) for
-dependencies, [data](docs/DATASETS.md) and initialization weights.
+VoxelDiT2 reconstructs electron microscopy (EM) on a **4 nm isotropic output
+grid** without a separate encoder or decoder. [CPT](#continued-pretraining-cpt)
+learns intensity reconstruction from raw images. [Joint fine-tuning](#joint-fine-tuning-sft)
+adds membrane boundary and soft distance-to-boundary predictions from the same
+transformer. Training and inference use local files only.
 
 ## Code map
 
 The [iso4nm package](voxeldit2/iso4nm) contains:
 
 - `datasets/datamodule.py`: `CPTDataModule` owns split setup, manifests and distributed loaders.
-- `datasets/lazy.py` and `transforms/`: HDF5 crops, degradation and physical resampling.
-- `models/`: transformer layers, network and PixelDiT2 weight import.
+- `datasets/lazy.py`, `datasets/targets.py` and `transforms/`: HDF5 crops, native targets, degradation and physical resampling.
+- `models/`: transformer, voxel readouts and weights-only initialization.
 - `modules/cpt.py`: `VoxelDiT2CPTModule` uses Lightning automatic optimization, `losses/` and `metrics/`.
 - `callbacks/`: native checkpoints, run safety and TensorBoard panels.
 - `inference/`: reverse flow and tiled prediction.
@@ -21,7 +21,9 @@ The config stays in [configs/](configs), and [tests/iso4nm/](tests/iso4nm)
 mirrors the task. `from voxeldit2 import VoxelDiT2` remains the public model import.
 `model(x, t, spacing)` preserves the `[B, 1, Z, Y, X]` cube shape. Use a scalar
 time or one per sample (`[B]` or `[B, 1]`), and a shared ZYX spacing triple
-or `[B, 3]` spacings in nanometres.
+or `[B, 3]` spacings in nanometres. With a joint model,
+`image, logits = model(x, t, spacing, return_segmentation=True)` also returns
+`[B, 2, Z, Y, X]` logits in boundary, medial order.
 
 ## Environment setup
 
@@ -235,9 +237,69 @@ PYTHONPATH="$(pwd)" python scripts/train.py validate -c configs/iso4nm_cpt.yaml 
   --ckpt_path outputs/cpt_lightning/best.ckpt
 ```
 
+## Joint fine-tuning (SFT)
+
+[iso4nm_sft.yaml](configs/iso4nm_sft.yaml) is standalone. A fresh fit loads the
+transformer and reconstruction readout from `outputs/cpt_lightning/best.ckpt`
+before sanity validation. Only the two new readouts start from random weights.
+The optimizer and schedule start at zero in `outputs/sft_lightning/`.
+Defaults: 480³, batch 2 per GPU, peak LR `1e-5`, 500 warmup steps, 20,000 updates.
+Use `--model.crop=240` for a smaller run. The output directory must be empty or absent.
+
+Check the pretrained weights and [label pairs](docs/DATASETS.md#sft-label-pairs)
+without fitting, then launch from the project root:
+
+```bash
+conda activate voxel
+OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$(pwd)" \
+python scripts/train.py fit -c configs/iso4nm_sft.yaml --check
+
+CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+OMP_NUM_THREADS=16 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$(pwd)" \
+torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
+  -c configs/iso4nm_sft.yaml --trainer.devices=8 --trainer.strategy=ddp >> sft_lightning.log
+```
+
+For a single GPU use `PYTHONPATH="$(pwd)" python scripts/train.py fit -c configs/iso4nm_sft.yaml`.
+To **resume an interrupted eight-GPU SFT run**, use its saved config and `last.ckpt`:
+
+```bash
+CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7" \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+OMP_NUM_THREADS=16 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$(pwd)" \
+torchrun --standalone --nproc-per-node=8 scripts/train.py fit \
+  -c outputs/sft_lightning/config.yaml --trainer.devices=8 --trainer.strategy=ddp \
+  --ckpt_path outputs/sft_lightning/last.ckpt >> sft_lightning.log
+```
+
+Resume restores the SFT optimizer, schedule and ranking without reading CPT weights.
+Do not use `--ckpt_path` to initialize a new SFT run. For standalone validation:
+
+```bash
+PYTHONPATH="$(pwd)" python scripts/train.py validate -c configs/iso4nm_sft.yaml \
+  --ckpt_path outputs/sft_lightning/best.ckpt
+```
+
+Reconstruction trains on every crop. Paired crops use the degraded observation
+at `t=1` without blending in clean EM. The two independent heads share the
+finest 4 nm token features. Their sigmoid scores are averaged in FP32 over the
+original **native label cells**, including fractional pitches. Labels are never
+resampled into 4 nm supervision. Validation scores the first native-input
+pass, not the synthetic reconstruction test.
+
+`train/loss = reconstruction_loss + 0.002 × boundary_loss + 0.005 × medial_loss`.
+The boundary loss averages masked binary cross-entropy and soft Dice loss.
+The medial loss uses Smooth L1 (`beta=0.1`). Each head averages over supported
+crops across ranks; unlabeled crops and unsupported targets contribute no
+segmentation loss. SFT selects `best.ckpt` by the lower **unweighted mean**
+of the two validation losses, `val/mean_segmentation_loss`. Reconstruction
+metrics remain available. Native labels cannot verify detail between sections.
+
 ## TensorBoard
 
-Run `tensorboard --logdir outputs/cpt_lightning` in the `voxel` environment. If you
+Run `tensorboard --logdir outputs/sft_lightning` for SFT or
+`tensorboard --logdir outputs/cpt_lightning` for CPT in the `voxel` environment. If you
 changed `--trainer.default_root_dir`, use that directory instead. TensorBoard is
 the default. A configured Lightning logger receives the scalar summaries;
 only TensorBoard receives image panels. Use `--trainer.logger=false` to disable
@@ -245,7 +307,7 @@ event logging. Additional checkpoints must use separate filenames from
 `best.ckpt` and `last.ckpt`. CPT requires its own atomic checkpoint I/O plugin.
 
 - **Training** (first step, every 10 steps, epoch and checkpoint boundaries, and final step): `train/loss`,
-`train/native_mae`, `train/seam` and `train/lr`. The loss is valid native MSE +
+`train/native_mae`, `train/seam` and `train/lr`. The reconstruction loss is valid native MSE +
 0.1 × valid native MAE + 0.05 × patch-boundary penalty, plus the weighted
 rotation error on probe steps. `train/rotation_mae` averages only probes.
 `train/section_dropout_fraction` is the fraction of crops with a synthetic gap.
@@ -281,6 +343,25 @@ shown by nearest cell for comparison. If a crop has excluded targets, the extra 
 targets** row shows excluded regions in black. All validation passes use the
 same diffusion step count. Sanity checks write no images. Step timing goes to
 the status log, not TensorBoard.
+
+### Segmentation images and scalars
+
+After each SFT epoch, open **Images** for these paired train and validation tags:
+
+- `{stage}/{dataset}/membrane_boundary`: probability of a face-neighbor label change.
+- `{stage}/{dataset}/soft_distance_to_boundary`: zero at the boundary, one at the
+  maximum supported distance within a visible component.
+
+Rows are central **XY, XZ, YZ** planes. Columns compare measured EM, 4 nm prediction,
+the native-grid mean used for loss and the native target. Pink marks excluded
+targets, distinct from a valid zero. Native cells are repeated only for display.
+The `segmentation_legend` text card explains the score scales and sample step.
+Panels use a supported pair even when the first view is unlabeled or belongs
+to another rank. Unpaired groups such as FIB-SEM get reconstruction panels only.
+
+`boundary_loss`, `boundary_dice` (threshold 0.5), `medial_loss` and `medial_mae`
+are logged under `train/`, `val/` and `val/{dataset}/` only where supported.
+`train/reconstruction_loss` reports the reconstruction term separately in SFT.
 
 ## What is supervised
 
@@ -381,6 +462,20 @@ The final name appears only after the file closes;
 existing destinations are never replaced. Use a filesystem supporting hard
 links and enough space for uncompressed chunks and a safety margin (over
 500 GiB for a full MICrONS stack).
+
+To export all three aligned fields from a trained SFT checkpoint:
+
+```bash
+CUDA_VISIBLE_DEVICES="0" PYTHONPATH="$(pwd)" \
+python -m voxeldit2.inference data/SNEMI3D/AC3_cc_inputs.h5 outputs/AC3_joint.h5 \
+  --segmentation --checkpoint outputs/sft_lightning/best.ckpt
+```
+
+`--segmentation` defaults to `outputs/sft_lightning/best.ckpt`, then its `last.ckpt`.
+It writes `main`, `boundary` and `medial` in one HDF5 file, using roughly three
+times the space. Divide the two uint8 score maps by 255 to recover scores in
+`[0,1]`. They come from `t=1` even in multistep inference; only `main` receives
+measurement correction. These maps are not instance IDs or binary skeletons.
 
 The architecture builds on *PixelDiT2: Representation-Grounded Pixel Diffusion
 Transformers* (arXiv:2609.24919). The [source license](LICENSE) does not grant

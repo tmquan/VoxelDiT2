@@ -36,6 +36,23 @@ def cfg(tmp_path, tiny_grids):
 
 
 @pytest.fixture
+def sft_cfg(cfg, tmp_path):
+    """One paired source per split, using distinct uint64 IDs that would collide in FP32."""
+    (tmp_path / "labels").mkdir()
+    ids = np.full((24, 24, 24), 2**63 + 7, dtype=np.uint64)
+    ids[:, :, 12:] += 1
+    pairs = []
+    for split in ("train", "val"):
+        path = f"labels/{split}.h5"
+        with h5py.File(tmp_path / path, "x") as f:
+            f["main"] = ids
+        pairs.append({"raw": f"EM/{split}.h5", "label": path})
+    cfg["model"]["segmentation"] = True
+    cfg["data"]["label_pairs"] = pairs
+    return cfg
+
+
+@pytest.fixture
 def fit(cfg):
     def run(*, steps=None, resume=False):
         options = {**cfg, "trainer": dict(cfg["trainer"])}

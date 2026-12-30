@@ -28,15 +28,18 @@ from ..transforms import (
 
 
 @torch.no_grad()
-def reconstruct(model, x1, spacing, steps=1):
-    """Return the unprojected estimate. Consistency needs the original coarse samples."""
+def reconstruct(model, x1, spacing, steps=1, *, return_segmentation=False):
+    """Return the unprojected estimate and, on request, logits from the t=1 pass."""
     if steps < 1:
         raise ValueError("At least one reconstruction step required")
     state = x1
     for i in range(steps, 0, -1):
-        clean = predict_clean(model, state, i / steps, spacing)
+        if return_segmentation and i == steps:
+            clean, logits = predict_clean(model, state, 1.0, spacing, return_segmentation=True)
+        else:
+            clean = predict_clean(model, state, i / steps, spacing)
         if i == 1:
-            return clean
+            return (clean, logits) if return_segmentation else clean
         # Reverse Euler with v=(state-clean)/t and dt=-1/steps; never divide at t=0.
         state = torch.lerp(state, clean, 1 / i)
 
@@ -134,16 +137,18 @@ def _registration(raw, result, spacing):
 
 
 @contextmanager
-def _output(destination, shape):
+def _output(destination, shape, segmentation):
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=destination.parent, suffix=".partial") as tmp:
         with h5py.File(tmp.name, "w") as out:
-            result = out.create_dataset("main", shape, dtype="u1", chunks=True)
-            size = math.prod(
-                math.ceil(n / k) * k for n, k in zip(shape, result.chunks, strict=True)
+            names = ("main", "boundary", "medial") if segmentation else ("main",)
+            datasets = [out.create_dataset(name, shape, dtype="u1", chunks=True) for name in names]
+            size = sum(
+                math.prod(math.ceil(n / k) * k for n, k in zip(shape, ds.chunks, strict=True))
+                for ds in datasets
             )
             required = size + max(2**20, size // 100)
             free = shutil.disk_usage(destination.parent).free
@@ -151,17 +156,21 @@ def _output(destination, shape):
                 raise OSError(
                     f"Output requires {required:,} bytes including margin; {free:,} available"
                 )
-            result.attrs["complete"] = False
-            yield result
-            result.attrs["complete"] = True
+            for ds in datasets:
+                ds.attrs["complete"] = False
+            yield datasets
+            for ds in datasets:
+                ds.attrs["complete"] = True
         # Publish the closed HDF5 file atomically, without replacing a concurrent export.
         os.link(tmp.name, destination)
 
 
 @torch.inference_mode()
-def predict_volume(model, source, destination, side, spacing=None, steps=1):
+def predict_volume(model, source, destination, side, spacing=None, steps=1, *, segmentation=False):
     if side < 1 or steps < 1:
         raise ValueError("Tile size and reconstruction steps must be positive")
+    if segmentation and not model.segmentation_heads:
+        raise ValueError("--segmentation requires an SFT checkpoint with both segmentation heads")
     device = next(model.parameters()).device
     model.eval()
     validate_crop(side, model.patch, model.ar)
@@ -171,8 +180,14 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
         spacing = raw_spacing(raw, spacing)
         shape = grid_shape(raw.shape, spacing, FINE)
         stride, halo = (side, 0) if max(shape) <= side else tile_layout(side, model.patch, model.ar)
-        with _output(destination, shape) as result:
-            _registration(raw, result, spacing)
+        with _output(destination, shape, segmentation) as datasets:
+            result, *maps = datasets
+            for ds in datasets:
+                _registration(raw, ds, spacing)
+            for ds in maps:
+                ds.attrs["score_scale"] = 1 / 255
+                ds.attrs["flow_time"] = 1.0
+                ds.attrs["measurement_consistency"] = False
             result.attrs["normalization_bounds"] = (lo, hi)
             result.attrs["diffusion_steps"] = steps
             result.attrs["measurement_consistency"] = True
@@ -191,7 +206,17 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1):
                 with torch.autocast(
                     device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
                 ):
-                    prediction = reconstruct(model, tile, spacing, steps)
+                    prediction = reconstruct(
+                        model, tile, spacing, steps, return_segmentation=segmentation
+                    )
+                if segmentation:
+                    prediction, logits = prediction
+                    if not torch.isfinite(logits).all():
+                        raise FloatingPointError(f"Non-finite segmentation at {dst}")
+                    for i, ds in enumerate(maps):
+                        score = logits[0, i][keep].float().sigmoid()
+                        ds[dst] = score.mul_(255).round_().byte().cpu().numpy()
+                    del logits
                 core = rearrange(prediction, "1 1 z y x -> z y x")[keep]
                 core_mask = valid[samples] if valid is not None else None
                 core = match_measurements(core, data[samples], spacing, origin, valid=core_mask)

@@ -1,0 +1,135 @@
+seed_everything: 42
+save_every: 1000
+
+trainer:
+  default_root_dir: outputs/sft_lightning
+  accelerator: auto
+  devices: 1
+  max_steps: 20000
+  gradient_clip_val: 1.0
+  log_every_n_steps: 10
+  num_sanity_val_steps: 2
+  enable_model_summary: false
+  use_distributed_sampler: false
+  reload_dataloaders_every_n_epochs: 0
+
+model:
+  init: outputs/cpt_lightning/best.ckpt  # weights only; SFT resume uses --ckpt_path
+  segmentation: true
+  boundary_weight: 0.002
+  medial_weight: 0.005
+  crop: 480
+  patch: 16
+  width: 1280
+  depth: 32
+  heads: 16
+  ar: true
+  checkpointing: false
+  lr: 0.00001
+  warmup: 500
+  section_dropout: 0.1
+  rotation_every: 4
+  rotation_weight: 0.01
+  val_diffusion_steps: 1
+
+data:
+  data_root: data
+  batch_size: 2
+  workers: 16
+  steps_per_epoch: 500
+  # Native spacings in ZYX order (nm). All images train reconstruction.
+  datasets:
+    SNEMI3D:
+      spacing:
+        - 30
+        - 6
+        - 6
+      zero_is_background: true
+      train:
+        - neurons_cc_5904x4816x1848_x2512_y4432_z0_volume.h5
+      exclude_z:
+        - 1049
+        - 1305
+      val:
+        - AC3_cc_inputs.h5
+        - AC4_cc_inputs.h5
+    CREMI3D:
+      spacing:
+        - 40
+        - 4
+        - 4
+      train:
+        - cremi3d_sample_A_volume.h5
+        - cremi3d_sample_B_volume.h5
+        - cremi3d_sample_A+_padded_volume.h5
+        - cremi3d_sample_B+_padded_volume.h5
+      val:
+        - cremi3d_sample_C_volume.h5
+        - cremi3d_sample_C+_padded_volume.h5
+    MICRONS:
+      spacing:
+        - 40
+        - 8
+        - 8
+      train:
+        - minnie65_mip0_4096x4096x800_x45000_y75000_z16500_volume.h5
+        - minnie65_mip0_4096x4096x800_x50000_y60000_z16000_volume.h5
+        - minnie65_mip0_4096x4096x800_x60000_y50000_z17500_volume.h5
+        - minnie65_mip0_4096x4096x800_x80000_y70000_z16500_volume.h5
+        - minnie65_mip0_4096x4096x800_x90000_y85000_z18500_volume.h5
+        - minnie65_mip0_4096x4096x800_x95000_y50000_z18500_volume.h5
+        - minnie65_mip0_4096x4096x800_x105000_y80000_z16500_volume.h5
+        - minnie65_mip0_4096x4096x800_x110000_y60000_z18000_volume.h5
+        - minnie65_mip0_4096x4096x800_x125000_y70000_z16500_volume.h5
+        - minnie65_mip0_4096x4096x800_x130000_y50000_z17000_volume.h5
+        - minnie65_mip0_4096x4096x800_x140000_y80000_z17500_volume.h5
+      val:
+        - minnie65_mip0_4096x4096x800_x70000_y90000_z17000_volume.h5
+    FIB-SEM:
+      spacing:
+        - 4
+        - 4
+        - 4
+      train:
+        - jrc_mus-cortex-3/train.h5
+        - jrc_fly-fsb-1/train.h5
+      val:
+        - jrc_mus-cortex-3/val.h5
+        - jrc_fly-fsb-1/val.h5
+  # Relative to data_root. Labels are supervision only; split follows the raw image.
+  label_pairs:
+    - raw: SNEMI3D/AC3_cc_inputs.h5
+      label: SNEMI3D/AC3_labels.h5
+    - raw: SNEMI3D/AC4_cc_inputs.h5
+      label: SNEMI3D/AC4_labels.h5
+    - raw: CREMI3D/cremi3d_sample_A_volume.h5
+      label: CREMI3D/cremi3d_sample_A_segmentation.h5
+    - raw: CREMI3D/cremi3d_sample_B_volume.h5
+      label: CREMI3D/cremi3d_sample_B_segmentation.h5
+    - raw: CREMI3D/cremi3d_sample_C_volume.h5
+      label: CREMI3D/cremi3d_sample_C_segmentation.h5
+    # Supplied v1300 instance annotations; not independently verified ground truth.
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x45000_y75000_z16500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x45000_y75000_z16500_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x50000_y60000_z16000_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x50000_y60000_z16000_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x60000_y50000_z17500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x60000_y50000_z17500_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x70000_y90000_z17000_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x70000_y90000_z17000_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x80000_y70000_z16500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x80000_y70000_z16500_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x90000_y85000_z18500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x90000_y85000_z18500_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x95000_y50000_z18500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x95000_y50000_z18500_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x105000_y80000_z16500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x105000_y80000_z16500_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x110000_y60000_z18000_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x110000_y60000_z18000_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x125000_y70000_z16500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x125000_y70000_z16500_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x130000_y50000_z17000_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x130000_y50000_z17000_v1300_segmentation.h5
+    - raw: MICRONS/minnie65_mip0_4096x4096x800_x140000_y80000_z17500_volume.h5
+      label: MICRONS/minnie65_mip0_4096x4096x800_x140000_y80000_z17500_v1300_segmentation.h5

@@ -72,7 +72,9 @@ def reconstruction_metrics(candidates, raw, spacing, valid=None):
     return metrics
 
 
-def evaluate_view(model, raw, spacing, observed, valid, *, side, steps, view):
+def evaluate_view(
+    model, raw, spacing, observed, valid, *, side, steps, view, return_segmentation=False
+):
     """Evaluate a fixed crop on both the synthetic and native observation paths."""
     # Only the degraded measurements may constrain the synthetic reconstruction.
     samples, sample_mask = observed_samples(raw, spacing, observed, side, valid)
@@ -92,7 +94,12 @@ def evaluate_view(model, raw, spacing, observed, valid, *, side, steps, view):
     )
 
     native_input = resample(fill_sections(raw, valid), spacing, FINE, (side,) * 3)
-    native = reconstruct(model, native_input, spacing, steps=steps)
+    if return_segmentation:
+        native, logits = reconstruct(
+            model, native_input, spacing, steps=steps, return_segmentation=True
+        )
+    else:
+        native = reconstruct(model, native_input, spacing, steps=steps)
     supervised = target_validity(raw, valid)
     y, target = measured(native, raw, spacing)
     metrics["native_input/mae"] = valid_mean((y - target).abs(), supervised)
@@ -104,4 +111,5 @@ def evaluate_view(model, raw, spacing, observed, valid, *, side, steps, view):
     fine_mask = grid_validity(supervised, spacing, FINE, native.shape[-3:])
     metrics["native_input/rotation_mae"] = valid_mean((native - rotated).abs(), fine_mask)
     metrics["invalid_fraction"] = (~supervised).float().mean()
-    return metrics, x1, corrected
+    result = metrics, x1, corrected
+    return (result, logits) if return_segmentation else result

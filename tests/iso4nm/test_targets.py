@@ -1,0 +1,155 @@
+"""Native-grid targets, registration, and shared sampling for the two segmentation heads."""
+
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+import torch
+import yaml
+
+from voxeldit2.iso4nm.datasets import CPTDataModule, Crops
+from voxeldit2.iso4nm.datasets.targets import native_targets, read_targets
+from voxeldit2.iso4nm.transforms import FINE
+
+
+def test_sft_keeps_cpt_splits_and_only_pairs_annotated_volumes():
+    cpt, sft = (
+        yaml.safe_load(Path(f"configs/iso4nm_{mode}.yaml").read_text()) for mode in ("cpt", "sft")
+    )
+    pairs = sft["data"]["label_pairs"]
+    mapping = {pair["raw"]: pair["label"] for pair in pairs}
+    assert len(mapping) == len(set(mapping.values())) == len(pairs) == 17
+    counts = {"train": 0, "val": 0}
+    for name, spec in cpt["data"]["datasets"].items():
+        current = sft["data"]["datasets"][name]
+        assert all(current[k] == v for k, v in spec.items())
+        for split in counts:
+            counts[split] += sum(f"{name}/{path}" in mapping for path in current[split])
+    assert counts == {"train": 13, "val": 4}
+    assert not any("+" in path or "FIB-SEM" in path for path in mapping)
+    assert mapping["SNEMI3D/AC4_cc_inputs.h5"] == "SNEMI3D/AC4_labels.h5"
+    assert all(
+        label == raw.replace("_volume.h5", "_v1300_segmentation.h5")
+        for raw, label in mapping.items()
+        if raw.startswith("MICRONS/")
+    )
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_both_faces_of_touching_uint64_ids_are_boundaries(axis):
+    ids = np.full((8, 8, 8), 2**63 + 7, dtype=np.uint64)
+    ids.swapaxes(0, axis)[4:] += 1
+    edge, medial = native_targets(ids, FINE)
+    assert edge.sum() == 2 * 8**2
+    assert edge.swapaxes(0, axis)[3:5].all()
+    assert not medial[edge == 1].any()
+    assert medial.max() == 1
+
+
+def test_component_peaks_are_independent_and_use_physical_distance():
+    ids = np.zeros((7, 13, 21), np.int64)
+    ids[1:6, 1:12, 1:12] = 42
+    ids[1:6, 1:6, 13:18] = 42
+    ids[2, 8, 13:19] = 21  # all boundary, no supported medial maximum
+    edge, medial = native_targets(ids, (12, 4, 4), zero_is_background=True)
+    assert medial[3, 6, 6] == medial[3, 3, 15] == 1
+    assert medial[2, 6, 6] == pytest.approx(12 / 20, abs=0.001)
+    assert medial[3, 6, 2] == pytest.approx(4 / 20, abs=0.001)
+    assert edge[2, 8, 13:19].all() and (medial[2, 8, 13:19] == -1).all()
+    assert medial[0, 0, 0] == 0  # known background
+
+
+def test_unknown_interfaces_are_not_negative_examples_or_distance_seeds():
+    ids = np.ones((7, 7, 15), dtype=np.int64)
+    ids[..., 10:] = 2
+    ids[..., 2] = -1
+    ids[..., 5] = 0
+    edge, medial = native_targets(ids, FINE)
+    assert (edge[..., 1:7] == -1).all()
+    assert (medial[..., :7] == -1).all()
+    assert (edge[..., 9:11] == 1).all()
+    assert (medial[..., -1] == 1).all()
+    np.testing.assert_array_equal(native_targets(ids.astype(np.uint64), FINE), (edge, medial))
+    background, _ = native_targets(ids, FINE, zero_is_background=True)
+    assert (background[..., 4:7] == 1).all() and (background[..., 2] == -1).all()
+
+
+def test_known_transition_is_preserved_even_when_other_faces_touch_void():
+    ids = np.zeros((5, 5, 5), dtype=np.uint64)
+    ids[2, 2, 1:3] = (2**63 + 1, 2**63 + 2)
+    edge, medial = native_targets(ids, FINE)
+    assert (edge == 1).sum() == 2 and (edge[2, 2, 1:3] == 1).all()
+    assert (edge[ids == 0] == -1).all() and (medial == -1).all()
+
+
+def test_halo_normalizes_before_trimming_and_does_not_cross_holdout():
+    ids = np.ones((120, 6, 6), dtype=np.uint16)
+    ids[45:] = 2
+    region = (slice(40, 44), slice(0, 6), slice(0, 6))
+    edge, medial = read_targets(ids, region, FINE, None, False)
+    assert not edge.any()  # no artificial boundary at either face of the output
+    # The expanded Z range is [8, 76), so the maximum distance on ID 1 is 36 cells.
+    np.testing.assert_allclose(medial[:, 0, 0], np.arange(4, 0, -1) / 36, atol=0.001)
+    edge, medial = read_targets(ids, region, FINE, (44, 100), False)
+    assert not edge.any() and (medial == -1).all()
+
+
+def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
+    raw = np.broadcast_to(np.arange(100, 164, dtype=np.uint8)[:, None, None], (64, 16, 16)).copy()
+    raw[12] = 0  # index 1 rejects z=10 and accepts z=28, then z=29
+    ids = np.ones(raw.shape, np.uint64)
+    ids[34:] = 2
+    for filename, volume in (("EM/train.h5", raw), ("labels/train.h5", ids)):
+        with h5py.File(tmp_path / filename, "w") as f:
+            f["main"] = volume
+    config = {**sft_cfg["data"], "crop": 16, "seed": 42, "batch_size": 2}
+    paired = Crops(config, True)
+    unpaired = Crops({**config, "label_pairs": None}, True)
+    for index in (1, 3, 4, 7):
+        ref, batch = unpaired[index], paired[index]
+        assert torch.equal(ref.raw, batch.raw) and ref.targets is None
+        assert ref.spacing == batch.spacing and ref.observed == batch.observed
+        assert ref.section_axes == batch.section_axes
+        packed = paired.read_candidates(index)
+        actual = paired.prepare(packed, "cpu").normalized()
+        assert torch.equal(batch.targets, actual.targets)
+        assert actual.targets.shape == (2, 2, 16, 16, 16)
+        intensity = (actual.raw[:, 0] * 255).round()
+        assert torch.equal(actual.targets[:, 0], (intensity == 133) | (intensity == 134))
+        if index == 1:
+            assert intensity.amin((1, 2, 3)).tolist() == [128, 129]
+            assert not actual.targets[:, 1][actual.targets[:, 0] == 1].any()
+
+
+@pytest.mark.parametrize(
+    "fault", ["shape", "float", "spacing", "axes", "origin", "alias", "typo", "empty"]
+)
+def test_pair_checks_reject_incompatible_or_unusable_labels(sft_cfg, tmp_path, fault):
+    data = sft_cfg["data"]
+    file = tmp_path / "labels/train.h5"
+    if fault == "typo":
+        data["label_pairs"][0]["raw"] = "EM/oops.h5"
+    elif fault == "alias":
+        file.unlink()
+        file.hardlink_to(tmp_path / "labels/val.h5")
+    elif fault in ("shape", "float"):
+        with h5py.File(file, "w") as f:
+            f.create_dataset(
+                "main", (23 if fault == "shape" else 24, 24, 24), "f4" if fault == "float" else "u4"
+            )
+    elif fault == "origin":
+        with h5py.File(tmp_path / "EM/train.h5", "r+") as f:
+            f["main"].attrs["origin_zyx_nm"] = (0, 0, 0)
+        with h5py.File(file, "r+") as f:
+            f["main"].attrs["origin_zyx_nm"] = (1, 0, 0)
+    else:
+        with h5py.File(file, "r+") as f:
+            if fault == "spacing":
+                f["main"].attrs["resolution_zyx_nm"] = (40, 4, 4)
+            elif fault == "axes":
+                f["main"].attrs["axes"] = "XYZ"
+            else:
+                f["main"][:] = 0
+    with pytest.raises(ValueError, match=r"(?i)label|integer main"):
+        CPTDataModule(**data, crop=16, seed=42).check_inputs()

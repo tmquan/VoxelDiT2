@@ -30,7 +30,12 @@ def main():
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        help="Defaults to outputs/cpt_lightning/best.ckpt then last.ckpt. Legacy .pt requires an explicit path.",
+        help="Defaults to best.ckpt then last.ckpt in the CPT or SFT run directory.",
+    )
+    parser.add_argument(
+        "--segmentation",
+        action="store_true",
+        help="Export 4 nm boundary and medial scores alongside main. Requires an SFT checkpoint.",
     )
     parser.add_argument(
         "--spacing",
@@ -41,11 +46,20 @@ def main():
     )
     parser.add_argument("--steps", type=int, default=1)
     args = parser.parse_args()
-    best = Path("outputs/cpt_lightning/best.ckpt")
+    run = "sft_lightning" if args.segmentation else "cpt_lightning"
+    best = Path("outputs") / run / "best.ckpt"
     checkpoint = args.checkpoint or (best if best.is_file() else best.with_name("last.ckpt"))
     model, crop = load_model(checkpoint)
     model.to("cuda" if torch.cuda.is_available() else "cpu")
-    predict_volume(model, args.source, args.destination, crop, args.spacing, args.steps)
+    predict_volume(
+        model,
+        args.source,
+        args.destination,
+        crop,
+        args.spacing,
+        args.steps,
+        segmentation=args.segmentation,
+    )
 
 
 if __name__ == "__main__":

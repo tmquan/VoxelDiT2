@@ -1,0 +1,78 @@
+"""Supervise fine predictions only at the resolution of the original annotations."""
+
+from typing import NamedTuple
+
+import torch
+import torch.nn.functional as F
+
+from ..transforms import measured
+
+
+class SegmentationStats(NamedTuple):
+    """Per-head sums over supported crops, in boundary, medial order."""
+
+    losses: torch.Tensor
+    scores: torch.Tensor  # hard boundary Dice, medial MAE
+    counts: torch.Tensor
+
+    def detached(self):
+        return torch.stack(self).detach()
+
+    @classmethod
+    def unpaired(cls, heads):
+        # Give every parameter a zero gradient on unlabeled DDP ranks, without
+        # allocating two full 480³ outputs or fabricating negative targets.
+        zeros = torch.stack(
+            [sum(p.flatten()[0] for p in head.parameters()) * 0 for head in heads.values()]
+        )
+        return cls(zeros, torch.zeros_like(zeros), torch.zeros_like(zeros))
+
+    def metrics(self, prefix):
+        metrics = {}
+        for i, (head, metric) in enumerate((("boundary", "dice"), ("medial", "mae"))):
+            if self.counts[i] > 0:
+                metrics[f"{prefix}/{head}_loss"] = self.losses[i] / self.counts[i]
+                metrics[f"{prefix}/{head}_{metric}"] = self.scores[i] / self.counts[i]
+        return metrics
+
+
+def _dice(pred, truth, valid):
+    dims = (-3, -2, -1)
+    overlap = (pred * truth * valid).sum(dims)
+    mass = ((pred + truth) * valid).sum(dims)
+    return (2 * overlap + 1e-6) / (mass + 1e-6)
+
+
+def segmentation_loss(logits, targets, spacing, valid, *, on_prediction=None):
+    """Compute masked losses per native crop, leaving cross-rank normalization to Lightning."""
+    with torch.autocast(logits.device.type, enabled=False):
+        fine = logits.float().sigmoid()
+        native, target = measured(fine, targets, spacing)
+        if native.shape != target.shape:
+            raise ValueError("Expected two native target channels aligned with the image")
+        d, h, w = native.shape[-3:]
+        keep = (target >= 0) & valid[..., :d, :h, :w]
+        if on_prediction is not None:
+            on_prediction(fine.detach(), native.detach(), target, keep)
+
+        edge, medial = native.unbind(1)
+        boundary, distance = target.float().clamp_min(0).unbind(1)
+        edge_valid, medial_valid = keep.unbind(1)
+        sizes = keep.sum((-3, -2, -1))
+        edge_n, medial_n = sizes.clamp_min(1).unbind(1)
+        # The projected probabilities (not the logits) are the native observations.
+        # Avoid a device-side BCE assertion on a failed rank; report NaNs collectively.
+        bce = F.binary_cross_entropy(edge.nan_to_num().clamp(0, 1), boundary, reduction="none")
+        bce = (bce * edge_valid).sum((-3, -2, -1)) / edge_n
+        edge_loss = 0.5 * (bce + 1 - _dice(edge, boundary, edge_valid))
+        regression = F.smooth_l1_loss(medial, distance, beta=0.1, reduction="none")
+        medial_loss = (regression * medial_valid).sum((-3, -2, -1)) / medial_n
+        present = sizes > 0
+        losses = torch.stack((edge_loss, medial_loss), dim=1)
+        losses = (losses * present).sum(0).masked_fill(~torch.isfinite(logits).all(), torch.nan)
+
+        with torch.no_grad():
+            dice = _dice((edge >= 0.5).float(), boundary, edge_valid)
+            mae = ((medial - distance).abs() * medial_valid).sum((-3, -2, -1)) / medial_n
+            scores = (torch.stack((dice, mae), dim=1) * present).sum(0)
+        return SegmentationStats(losses, scores, present.sum(0).float())
