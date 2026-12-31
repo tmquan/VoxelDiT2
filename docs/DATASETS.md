@@ -62,6 +62,8 @@ the accepted location, with a 128 nm halo rounded up per axis and clipped at
 volume and split limits. It applies the same permutations, flips and rotations
 to EM, masks and both targets. It transfers compact native targets, without
 storing full-volume target maps. Instance IDs never pass through floating point.
+With `data.gpu_targets: true` the workers transfer the label IDs instead, and
+each rank computes the same two targets on its GPU with cuCIM.
 
 **Instance foreground** is one inside an instance and zero everywhere else
 that is known: on background, and on the boundary, which is every instance
@@ -75,11 +77,12 @@ zero is unknown. Unknown IDs and their adjacent interfaces are excluded, not
 treated as zeros.
 
 **Soft distance to boundary** uses Euclidean distance in nanometres, divided
-by the maximum supported distance of each visible six-connected component of
-each nonzero ID before trimming the halo. Its scale is local to the crop and
-halo. Background scores zero. Unknown nearest interfaces and components
-without a positive maximum are excluded from medial supervision. Neither
-head treats the crop faces as membranes.
+by the local thickness: the radius of the largest ball inside the instance
+that covers the voxel. The thickness is tested on 24 radii per crop, before
+trimming the halo. The score is one along the center line of every instance,
+thin branches included, and zero wherever the foreground target is zero.
+Voxels whose nearest interface is unknown are excluded from medial
+supervision. Neither head treats the crop faces as membranes.
 
 Both losses exclude incomplete native cells, black EM and real defects.
 Synthetic input gaps leave the original labels supervised. The validation

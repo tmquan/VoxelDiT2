@@ -16,7 +16,14 @@ from torch.utils.data import Dataset
 
 from ..transforms import degraded_spacing, native_shape, target_validity, validate_grid
 from .sections import screen_crop
-from .targets import label_metadata, label_paths, read_targets
+from .targets import (
+    Labels,
+    label_metadata,
+    label_paths,
+    read_labels,
+    read_targets,
+    resolve_targets,
+)
 
 _FLIP_AXES = tuple(axes for n in range(4) for axes in combinations(range(3), n))
 
@@ -28,7 +35,8 @@ class CropBatch(NamedTuple):
     observed: Sequence[float]
     valid: torch.Tensor | None
     section_axes: Sequence[int]
-    targets: torch.Tensor | None = None  # native [B, foreground/medial, Z, Y, X]; -1 is ignored
+    # Native [B, foreground/medial, Z, Y, X]; -1 is ignored. Deferred labels until the device.
+    targets: torch.Tensor | Sequence[Labels] | None = None
 
 
 class Candidates(NamedTuple):
@@ -134,6 +142,7 @@ def _crop(
     labels=None,
     spacing=None,
     zero_is_background=False,
+    defer=False,
 ):
     region = None
 
@@ -147,6 +156,8 @@ def _crop(
     if labels is None:
         return sample
     # Only the accepted draw incurs a label read and a distance transform.
+    if defer:
+        return (*sample, read_labels(labels, region, spacing, exclude_z, zero_is_background))
     return (*sample, *read_targets(labels, region, spacing, exclude_z, zero_is_background))
 
 
@@ -164,6 +175,9 @@ def _orient_crops(crops, spacing, observed, rng):
     variants = list(product(turns, _FLIP_AXES))
 
     def orient(volume, axes, flips):
+        if isinstance(volume, Labels):
+            # Targets do not exist yet. Remember the view and apply it once they do.
+            return volume._replace(axes=tuple(axes), flips=tuple(flips))
         if torch.is_tensor(volume):
             view = volume.permute(axes)
             return view.flip(flips) if flips else view
@@ -213,6 +227,7 @@ class Crops(Dataset):
         self.batch = cfg["batch_size"] if training else 1
         self.side = cfg["crop"]
         self.seed = cfg["seed"]
+        self.gpu_targets = bool(cfg.get("gpu_targets", False))
         self.root = Path(cfg["data_root"]).expanduser()
         self.manifest = {}
         self.groups = []
@@ -283,7 +298,7 @@ class Crops(Dataset):
         views = max(8, len(self.groups[group][2]))
         return range(group, views * len(self.groups), len(self.groups))
 
-    def _samples(self, spec, path, rng, count):
+    def _samples(self, spec, path, rng, count, defer=False):
         entry = self.manifest[str(path.relative_to(self.root))]
         size = native_shape(self.side, entry["spacing"])
         exclude_z = spec.get("exclude_z") if self.training else None
@@ -304,6 +319,7 @@ class Crops(Dataset):
                     labels=labels,
                     spacing=entry["spacing"],
                     zero_is_background=spec.get("zero_is_background", False),
+                    defer=defer,
                 )
                 for _ in range(count)
             ]
@@ -348,20 +364,23 @@ class Crops(Dataset):
         path = files[rng.integers(len(files)) if self.training else (index // n) % len(files)]
         return group, path, rng
 
-    def _read_batch(self, group, path, rng):
+    def _read_batch(self, group, path, rng, defer=False):
         name, spec, _ = self.groups[group]
-        samples, entry = self._samples(spec, path, rng, self.batch)
+        samples, entry = self._samples(spec, path, rng, self.batch, defer)
         return self._assemble(name, samples, entry, rng)
 
     def __getitem__(self, index):
         return self._read_batch(*self._source(index)).normalized()
 
     def read_candidates(self, index):
-        """Keep CPU-only label morphology in loader workers, including any crop retries."""
+        """Screen and read labeled crops in loader workers, including any crop retries.
+
+        Workers also compute the targets, unless ``gpu_targets`` leaves that to the device.
+        """
         group, path, rng = self._source(index)
         entry = self.manifest[str(path.relative_to(self.root))]
         if "label" in entry:
-            return self._read_batch(group, path, rng)
+            return self._read_batch(group, path, rng, self.gpu_targets)
         shape = native_shape(self.side, entry["spacing"])
         exclude = self.groups[group][1].get("exclude_z") if self.training else None
         with h5py.File(path, "r") as f:
@@ -374,7 +393,12 @@ class Crops(Dataset):
     def prepare(self, candidates, device):
         """Consume proposals in draw order, continuing the same RNG only for rejected crops."""
         if isinstance(candidates, ByteBatch):
-            return move_data_to_device(candidates, torch.device(device))
+            batch = move_data_to_device(candidates, torch.device(device))
+            if batch.crop.targets is None or torch.is_tensor(batch.crop.targets):
+                return batch
+            return batch._replace(
+                crop=batch.crop._replace(targets=resolve_targets(batch.crop.targets))
+            )
         group, path, rng, images = candidates
         name, spec, _ = self.groups[group]
         entry = self.manifest[str(path.relative_to(self.root))]
@@ -408,6 +432,9 @@ class Crops(Dataset):
         if template is not None:
             ones = torch.ones_like if torch.is_tensor(template) else np.ones_like
             valid = _stack([ones(template) if m is None else m for m in masks])
-        targets = torch.from_numpy(np.stack(maps, axis=1)) if maps else None
+        if maps and isinstance(maps[0][0], Labels):
+            targets = maps[0]
+        else:
+            targets = torch.from_numpy(np.stack(maps, axis=1)) if maps else None
         crop = CropBatch(name, _stack(images), spacing, observed, valid, section_axes, targets)
         return ByteBatch(crop, entry["bounds"])

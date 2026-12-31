@@ -1,5 +1,7 @@
 """Native-grid targets, registration, and shared sampling for the two segmentation heads."""
 
+import importlib.util
+from itertools import product
 from pathlib import Path
 
 import h5py
@@ -9,8 +11,17 @@ import torch
 import yaml
 
 from voxeldit2.iso4nm.datasets import CPTDataModule, Crops
-from voxeldit2.iso4nm.datasets.targets import native_targets, read_targets
+from voxeldit2.iso4nm.datasets.targets import (
+    Labels,
+    _local_thickness,
+    native_targets,
+    read_targets,
+)
 from voxeldit2.iso4nm.transforms import FINE
+
+
+def _has_cucim():
+    return all(importlib.util.find_spec(name) for name in ("cupy", "cucim"))
 
 
 def test_sft_keeps_cpt_splits_and_only_pairs_annotated_volumes():
@@ -51,14 +62,65 @@ def test_component_peaks_are_independent_and_use_physical_distance():
     ids = np.zeros((7, 13, 21), np.int64)
     ids[1:6, 1:12, 1:12] = 42
     ids[1:6, 1:6, 13:18] = 42
-    ids[2, 8, 13:19] = 21  # all boundary, no supported medial maximum
+    ids[2, 8, 13:19] = 21  # all boundary: zero in both targets
     foreground, medial = native_targets(ids, (12, 4, 4), zero_is_background=True)
     assert medial[3, 6, 6] == medial[3, 3, 15] == 1
     assert medial[2, 6, 6] == pytest.approx(12 / 20, abs=0.001)
     assert medial[3, 6, 2] == pytest.approx(4 / 20, abs=0.001)
-    assert not foreground[2, 8, 13:19].any() and (medial[2, 8, 13:19] == -1).all()
+    assert not foreground[2, 8, 13:19].any() and not medial[2, 8, 13:19].any()
     assert foreground[3, 6, 6] == 1  # instance interior
     assert foreground[0, 0, 0] == medial[0, 0, 0] == 0  # known background
+
+
+def test_soft_distance_is_one_on_every_center_line_and_zero_off_the_foreground():
+    ids = np.zeros((9, 21, 41), np.uint16)
+    ids[1:8, 1:20, 1:20] = 7  # thick body
+    ids[3:6, 9:12, 20:40] = 7  # thin branch of the same instance
+    foreground, medial = native_targets(ids, FINE, zero_is_background=True)
+    # A single maximum per instance would score the branch 4 nm / 12 nm.
+    assert medial[4, 10, 10] == medial[4, 10, 30] == 1
+    assert medial[4, 10, 3] == pytest.approx(8 / 12, abs=0.001)
+    assert (foreground >= 0).all() and (medial[foreground == 0] == 0).all()
+    assert (medial[foreground == 1] > 0).all() and medial.max() == 1
+
+
+@pytest.mark.parametrize("spacing", [(4, 4, 4), (40, 4, 4), (30, 6, 6)])
+def test_local_thickness_is_the_largest_covering_ball_on_the_tested_radii(spacing):
+    from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+    rng = np.random.default_rng(7)
+    inside = gaussian_filter(rng.random((6, 28, 28)), (0.5, 3, 3)) > 0.5
+    distance = distance_transform_edt(inside, sampling=spacing)
+    radius = _local_thickness(distance, spacing, levels=9)
+    # Brute force over every pair of voxels, on the same ladder of radii.
+    points = np.argwhere(np.ones_like(inside)) * spacing
+    apart = np.sqrt(np.square(points[:, None] - points[None]).sum(-1))
+    depth = distance.ravel()
+    expected = depth.copy()
+    for level in np.geomspace(depth[depth > 0].min(), depth.max(), 9)[1:]:
+        covered = ((apart < level) & (depth >= level)).any(1) & (depth > 0)
+        expected[covered] = np.maximum(expected[covered], level)
+    np.testing.assert_array_equal(radius.ravel(), expected)
+    assert (radius >= distance).all() and radius.max() == distance.max()
+    assert (radius[inside] > distance[inside]).any() and not radius[~inside].any()
+
+
+@pytest.mark.parametrize("zero_is_background", [False, True])
+def test_targets_from_cucim_equal_targets_from_scipy(zero_is_background):
+    cupy = pytest.importorskip("cupy")
+    if not (torch.cuda.is_available() and _has_cucim()):
+        pytest.skip("needs cuCIM and a CUDA device")
+    from scipy.ndimage import gaussian_filter
+
+    rng = np.random.default_rng(3)
+    ids = (gaussian_filter(rng.random((12, 96, 96)), (0.6, 5, 5)) * 40).astype(np.uint16)
+    if zero_is_background:
+        ids[ids % 5 == 0] = 0
+    for spacing in ((40, 4, 4), (30, 6, 6)):
+        host = native_targets(ids, spacing, zero_is_background=zero_is_background)
+        device = native_targets(cupy.asarray(ids), spacing, zero_is_background=zero_is_background)
+        np.testing.assert_array_equal(cupy.asnumpy(device), host)
+        assert (host[0] == 1).any() and (host[0] == 0).any() and host[1].max() == 1
 
 
 def test_unknown_interfaces_are_not_negative_examples_or_distance_seeds():
@@ -85,7 +147,8 @@ def test_known_transition_is_preserved_even_when_other_faces_touch_void():
     ids[2, 2, 1:3] = (2**63 + 1, 2**63 + 2)
     foreground, medial = native_targets(ids, FINE)
     assert (foreground == 0).sum() == 2 and (foreground[2, 2, 1:3] == 0).all()
-    assert (foreground[ids == 0] == -1).all() and (medial == -1).all()
+    assert (foreground[ids == 0] == -1).all() and (medial[ids == 0] == -1).all()
+    assert not medial[2, 2, 1:3].any()  # masked by the foreground
 
 
 def test_foreground_excludes_skimage_inner_boundary_on_its_documented_example():
@@ -177,6 +240,15 @@ def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
         if index == 1:
             assert intensity.amin((1, 2, 3)).tolist() == [128, 129]
             assert not actual.targets[:, 1][actual.targets[:, 0] == 0].any()
+    # Deferred labels give the same targets on the host and, with cuCIM, on a GPU.
+    deferred = Crops({**config, "gpu_targets": True}, True)
+    devices = ["cpu"] + ["cuda"] * (torch.cuda.is_available() and _has_cucim())
+    for index, device in product((1, 3, 4, 7), devices):
+        packed = deferred.read_candidates(index)
+        assert all(isinstance(item, Labels) for item in packed.crop.targets)
+        late = deferred.prepare(packed, device).normalized()
+        assert torch.equal(late.targets.cpu(), paired[index].targets)
+        assert torch.equal(late.raw.cpu(), paired[index].raw)
 
 
 @pytest.mark.parametrize(

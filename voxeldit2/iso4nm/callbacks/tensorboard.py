@@ -130,8 +130,8 @@ def log_segmentation(writer, step, stage, name, panel, *, sample_step):
         "Measured EM is the reference; predictions use t=1. Native mean averages the 4 nm "
         "scores over each fully covered acquisition voxel before loss. Pink targets are ignored. "
         "Instance foreground is one (white) inside an instance and zero (black) on its "
-        "boundary and on background. Soft distance is zero on the boundary and one at the "
-        "visible component's maximum distance.",
+        "boundary and on background. Soft distance is zero wherever the foreground is zero "
+        "and one along the center line of each instance.",
         step,
     )
 

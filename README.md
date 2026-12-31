@@ -353,8 +353,8 @@ After each SFT epoch, open **Images** for these paired train and validation tags
 - `{stage}/{dataset}/instance_foreground`: probability that a voxel lies inside an
   instance. White is one. Black is zero: background, membrane and the instance voxels
   that face a different label (scikit-image `find_boundaries` mode `inner`).
-- `{stage}/{dataset}/soft_distance_to_boundary`: zero at the boundary, one at the
-  maximum supported distance within a visible component.
+- `{stage}/{dataset}/soft_distance_to_boundary`: zero wherever the foreground is zero,
+  one along the center line of each instance.
 
 Rows are central **XY, XZ, YZ** planes. Columns compare measured EM, 4 nm prediction,
 the native-grid mean used for loss and the native target. Pink marks excluded

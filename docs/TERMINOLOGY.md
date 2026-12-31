@@ -13,8 +13,8 @@
   boundary.
 - **Boundary:** instance voxels with a different known ID across a voxel face
   (scikit-image `find_boundaries` mode `inner`).
-- **Medial score:** physical distance to the boundary normalized within each
-  visible connected component. It is a soft field, not a binary skeleton.
+- **Medial score:** physical distance to the boundary divided by the local thickness, so
+  it is one along the center line of an instance. It is a soft field, not a binary skeleton.
 - **AR:** coarse-to-fine refinement. The same transformer passes a correction
   from the 16 nm grid to 8 nm and then 4 nm.
 - **Native consistency:** error after projecting a prediction back to the

@@ -39,6 +39,7 @@ data:
   data_root: data
   batch_size: 2
   workers: 16
+  gpu_targets: true  # label targets on each rank's GPU with cuCIM; false uses the loader workers
   steps_per_epoch: 500
   # Native spacings in ZYX order (nm). All images train reconstruction.
   datasets:

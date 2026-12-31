@@ -14,7 +14,7 @@ The output filesystem must support file locking and hard links.
 Skip `conda create` if `voxel` already exists. Install the CUDA build separately
 so the CUDA wheel index does not select versions of unrelated packages.
 For an existing environment, rerun the requirements install. Joint SFT uses
-`connected-components-3d` and SciPy for label targets in the CPU workers.
+SciPy for label targets in the CPU workers, or cuCIM on the GPUs (see below).
 Building `h5py` from source needs HDF5, a C compiler and `pkg-config`.
 
 ```bash
@@ -27,6 +27,16 @@ python -m uv pip install --python "$CONDA_PREFIX/bin/python" \
 HDF5_DIR="$CONDA_PREFIX" python -m uv pip install --python "$CONDA_PREFIX/bin/python" \
   -r requirements.txt
 python -m uv pip check --python "$CONDA_PREFIX/bin/python"
+```
+
+Optional: compute the SFT label targets on the GPUs (`data.gpu_targets: true`,
+set in [iso4nm_sft.yaml](configs/iso4nm_sft.yaml)). cuCIM declares scikit-image and
+image codec dependencies without a Python 3.15 build. Its distance transform needs
+only CuPy, so install cuCIM without them. `pip check` then reports those two as missing.
+
+```bash
+python -m pip install cupy-cuda13x==14.3.0 lazy-loader==0.6
+python -m pip install --no-deps --extra-index-url https://pypi.nvidia.com cucim-cu13==26.12.0
 ```
 
 Optional: run the CPU tests. They generate small temporary volumes and do

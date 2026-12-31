@@ -1,5 +1,6 @@
 """Deterministic pre-batched crops and equally weighted validation groups."""
 
+import importlib.util
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -112,6 +113,7 @@ class CPTDataModule(pl.LightningDataModule):
         workers: int = 16,
         steps_per_epoch: int = 500,
         label_pairs: list[dict[str, str]] | None = None,
+        gpu_targets: bool = False,
     ):
         super().__init__()
         validate_grid(crop)
@@ -121,9 +123,15 @@ class CPTDataModule(pl.LightningDataModule):
             raise ValueError(
                 "Use positive batch_size and steps_per_epoch, nonnegative workers and seed"
             )
+        if type(gpu_targets) is not bool:
+            raise ValueError("gpu_targets must be boolean")
         self.save_hyperparameters(logger=False)
 
     def setup(self, stage):
+        cuda = self.trainer is not None and self.trainer.strategy.root_device.type == "cuda"
+        if self.hparams.gpu_targets and self.hparams.label_pairs and cuda:
+            if not all(importlib.util.find_spec(name) for name in ("cupy", "cucim")):
+                raise ModuleNotFoundError("gpu_targets needs CuPy and cuCIM; see INSTALLATION.md")
         # Cache fixed views within a per-rank budget, including any native targets.
         self._val_cache = {}
         self._val_bytes_left = 256 * 2**20 if stage == "fit" else 0
