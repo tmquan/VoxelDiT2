@@ -16,8 +16,8 @@ trainer:
 model:
   init: outputs/cpt_lightning/best.ckpt  # weights only; SFT resume uses --ckpt_path
   segmentation: true
-  boundary_weight: 0.002
-  medial_weight: 0.005
+  foreground_weight: 1.0
+  medial_weight: 1.0
   crop: 480
   patch: 16
   width: 1280
@@ -28,6 +28,9 @@ model:
   lr: 0.00001
   warmup: 500
   section_dropout: 0.1
+  mse_weight: 0.1  # reconstruction loss: mse_weight × MSE + mae_weight × MAE + seam_weight × seam
+  mae_weight: 1.0
+  seam_weight: 0.05
   rotation_every: 4
   rotation_weight: 0.01
   val_diffusion_steps: 1
@@ -58,6 +61,7 @@ data:
         - 40
         - 4
         - 4
+      zero_is_background: true
       train:
         - cremi3d_sample_A_volume.h5
         - cremi3d_sample_B_volume.h5
@@ -71,6 +75,7 @@ data:
         - 40
         - 8
         - 8
+      zero_is_background: true
       train:
         - minnie65_mip0_4096x4096x800_x45000_y75000_z16500_volume.h5
         - minnie65_mip0_4096x4096x800_x50000_y60000_z16000_volume.h5

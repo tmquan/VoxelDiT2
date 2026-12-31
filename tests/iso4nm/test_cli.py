@@ -46,6 +46,9 @@ CONFIG = "configs/iso4nm_cpt.yaml"
         "model.rotation_every=true",
         "model.rotation_weight=-0.1",
         "model.rotation_weight=.inf",
+        "model.mse_weight=.inf",
+        "model.mae_weight=-0.1",
+        "model.seam_weight=.nan",
         "model.section_dropout=true",
         "model.section_dropout=1.1",
         "model.section_dropout=.nan",
@@ -108,6 +111,9 @@ def test_isotropic_grids_and_patch_counts(overrides, side, token_counts, batch_s
     )
     assert data.hparams.seed == module.hparams.seed == 42
     assert data.hparams.steps_per_epoch == 500 and module.hparams.val_diffusion_steps == 1
+    declared = yaml.safe_load(Path(CONFIG).read_text())["model"]
+    for key in ("mse_weight", "mae_weight", "seam_weight", "rotation_weight"):
+        assert module.hparams[key] == declared[key]
     for spacing, shape in (
         ((30, 6, 6), (side * 2 // 15, side * 2 // 3, side * 2 // 3)),
         ((40, 4, 4), (side // 10, side, side)),

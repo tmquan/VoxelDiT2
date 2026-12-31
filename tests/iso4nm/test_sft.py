@@ -53,7 +53,7 @@ def test_fresh_sft_initializes_before_sanity_and_resume_needs_no_cpt(
     source.rename(tmp_path / "unavailable.ckpt")
     assert fit(steps=3, resume=True).trainer.global_step == 3
     network, side = load_model(run / "best.ckpt")
-    assert side == 16 and tuple(network.segmentation_heads) == ("boundary", "medial")
+    assert side == 16 and tuple(network.segmentation_heads) == ("foreground", "medial")
 
 
 @pytest.mark.parametrize("fault", ["pairs", "target_policy", "head_weight"])
@@ -110,11 +110,11 @@ def test_mixed_sft_resume_exactly_replays_unpaired_and_paired_batches(
         torch.testing.assert_close(actual[key], reference[key], atol=0, rtol=0)
     log = events()
     # Seed 42 draws paired images only at updates 2 and 6. No fake unlabeled scores.
-    assert sorted(x.step for x in log.Scalars("train/boundary_loss")) == [2, 6]
+    assert sorted(x.step for x in log.Scalars("train/foreground_loss")) == [2, 6]
     assert sorted(x.step for x in log.Scalars("train/medial_mae")) == [2, 6]
-    assert not any(k.startswith("val/Unpaired/boundary") for k in log.Tags()["scalars"])
+    assert not any(k.startswith("val/Unpaired/foreground") for k in log.Tags()["scalars"])
     assert log.Scalars("val/Unpaired/corrected/mae")
-    for metric in ("boundary_loss", "medial_loss", "boundary_dice", "medial_mae"):
+    for metric in ("foreground_loss", "medial_loss", "foreground_dice", "medial_mae"):
         assert [s.value for s in log.Scalars(f"val/{metric}")] == [
             s.value for s in log.Scalars(f"val/EM/{metric}")
         ]
@@ -123,6 +123,6 @@ def test_mixed_sft_resume_exactly_replays_unpaired_and_paired_batches(
 def test_no_medial_support_cannot_win_a_checkpoint(sft_cfg, tmp_path, fit):
     with h5py.File(tmp_path / "labels/val.h5", "r+") as f:
         f["main"][:] = 1
-    with pytest.raises(ValueError, match="supported boundary and medial"):
+    with pytest.raises(ValueError, match="supported foreground and medial"):
         fit()
     assert not (tmp_path / "run/best.ckpt").exists()

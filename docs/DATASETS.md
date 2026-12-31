@@ -63,11 +63,16 @@ volume and split limits. It applies the same permutations, flips and rotations
 to EM, masks and both targets. It transfers compact native targets, without
 storing full-volume target maps. Instance IDs never pass through floating point.
 
-**Membrane boundary** marks both sides of a transition between known IDs
-along any of the six face neighbors. Negative IDs and unsigned all-ones
-sentinels are unknown. Zero is background for SNEMI (`zero_is_background: true`)
-and unknown for CREMI and MICrONS. Unknown IDs and their adjacent interfaces
-are excluded, not treated as negative examples.
+**Instance foreground** is one inside an instance and zero everywhere else
+that is known: on background, and on the boundary, which is every instance
+voxel with a different known ID among its six face neighbors. Over known IDs
+the boundary equals scikit-image's
+`find_boundaries(ids, connectivity=1, mode="inner", background=0)`, so two
+touching instances are separated by a zero on each side of their shared face.
+Negative IDs and unsigned all-ones sentinels are unknown. Zero is background
+for SNEMI, CREMI and MICrONS (`zero_is_background: true`); without that flag
+zero is unknown. Unknown IDs and their adjacent interfaces are excluded, not
+treated as zeros.
 
 **Soft distance to boundary** uses Euclidean distance in nanometres, divided
 by the maximum supported distance of each visible six-connected component of

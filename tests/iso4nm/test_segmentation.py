@@ -59,7 +59,7 @@ def test_masks_and_supported_crop_counts_are_independent_per_head():
     stats = segmentation_loss(logits, targets, FINE, target_validity(raw, valid))
     assert stats.counts.tolist() == [2, 1]
     metrics = stats.metrics("train")
-    assert metrics["train/boundary_dice"] == 1
+    assert metrics["train/foreground_dice"] == 1
     assert metrics["train/medial_mae"] == 0.5
     stats.losses.sum().backward()
     assert logits.grad[:, :, :2].eq(0).all() and logits.grad[2].eq(0).all()
@@ -145,7 +145,7 @@ def test_mixed_rank_gradients_are_not_diluted_by_unlabeled_crops(cfg):
     left, metrics = module._joint_loss(torch.tensor(0.1), local)
     right, other = module._joint_loss(torch.tensor(0.2), empty)
     assert metrics["train/medial_loss"] == other["train/medial_loss"] == 1
-    assert metrics["train/boundary_loss"] == 1.5
+    assert metrics["train/foreground_loss"] == 1.5
     mean = (left + right) / 2
     assert mean.item() == pytest.approx(0.15 + 0.002 * 1.5 + 0.005)
     mean.backward()

@@ -37,13 +37,13 @@ def test_sft_keeps_cpt_splits_and_only_pairs_annotated_volumes():
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
-def test_both_faces_of_touching_uint64_ids_are_boundaries(axis):
+def test_both_faces_of_touching_uint64_ids_are_not_foreground(axis):
     ids = np.full((8, 8, 8), 2**63 + 7, dtype=np.uint64)
     ids.swapaxes(0, axis)[4:] += 1
-    edge, medial = native_targets(ids, FINE)
-    assert edge.sum() == 2 * 8**2
-    assert edge.swapaxes(0, axis)[3:5].all()
-    assert not medial[edge == 1].any()
+    foreground, medial = native_targets(ids, FINE)
+    assert (foreground == 0).sum() == 2 * 8**2 and foreground.sum() == 6 * 8**2
+    assert not foreground.swapaxes(0, axis)[3:5].any()
+    assert not medial[foreground == 0].any()
     assert medial.max() == 1
 
 
@@ -52,12 +52,13 @@ def test_component_peaks_are_independent_and_use_physical_distance():
     ids[1:6, 1:12, 1:12] = 42
     ids[1:6, 1:6, 13:18] = 42
     ids[2, 8, 13:19] = 21  # all boundary, no supported medial maximum
-    edge, medial = native_targets(ids, (12, 4, 4), zero_is_background=True)
+    foreground, medial = native_targets(ids, (12, 4, 4), zero_is_background=True)
     assert medial[3, 6, 6] == medial[3, 3, 15] == 1
     assert medial[2, 6, 6] == pytest.approx(12 / 20, abs=0.001)
     assert medial[3, 6, 2] == pytest.approx(4 / 20, abs=0.001)
-    assert edge[2, 8, 13:19].all() and (medial[2, 8, 13:19] == -1).all()
-    assert medial[0, 0, 0] == 0  # known background
+    assert not foreground[2, 8, 13:19].any() and (medial[2, 8, 13:19] == -1).all()
+    assert foreground[3, 6, 6] == 1  # instance interior
+    assert foreground[0, 0, 0] == medial[0, 0, 0] == 0  # known background
 
 
 def test_unknown_interfaces_are_not_negative_examples_or_distance_seeds():
@@ -65,34 +66,90 @@ def test_unknown_interfaces_are_not_negative_examples_or_distance_seeds():
     ids[..., 10:] = 2
     ids[..., 2] = -1
     ids[..., 5] = 0
-    edge, medial = native_targets(ids, FINE)
-    assert (edge[..., 1:7] == -1).all()
+    foreground, medial = native_targets(ids, FINE)
+    assert (foreground[..., 1:7] == -1).all()
     assert (medial[..., :7] == -1).all()
-    assert (edge[..., 9:11] == 1).all()
+    assert (foreground[..., 9:11] == 0).all() and (foreground[..., [7, 8, 11]] == 1).all()
     assert (medial[..., -1] == 1).all()
-    np.testing.assert_array_equal(native_targets(ids.astype(np.uint64), FINE), (edge, medial))
+    np.testing.assert_array_equal(
+        native_targets(ids.astype(np.uint64), FINE), (foreground, medial)
+    )
     background, _ = native_targets(ids, FINE, zero_is_background=True)
-    assert (background[..., 4:7] == 1).all() and (background[..., 2] == -1).all()
+    # Known background and the instance voxels facing it are both supervised zeros.
+    assert (background[..., 4:7] == 0).all() and (background[..., 2] == -1).all()
+    assert (background[..., 7:9] == 1).all()
 
 
 def test_known_transition_is_preserved_even_when_other_faces_touch_void():
     ids = np.zeros((5, 5, 5), dtype=np.uint64)
     ids[2, 2, 1:3] = (2**63 + 1, 2**63 + 2)
-    edge, medial = native_targets(ids, FINE)
-    assert (edge == 1).sum() == 2 and (edge[2, 2, 1:3] == 1).all()
-    assert (edge[ids == 0] == -1).all() and (medial == -1).all()
+    foreground, medial = native_targets(ids, FINE)
+    assert (foreground == 0).sum() == 2 and (foreground[2, 2, 1:3] == 0).all()
+    assert (foreground[ids == 0] == -1).all() and (medial == -1).all()
+
+
+def test_foreground_excludes_skimage_inner_boundary_on_its_documented_example():
+    # find_boundaries(labels, mode="inner") from the scikit-image 0.26 docstring.
+    ids = np.array(
+        [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 5, 5, 5, 0, 0],
+            [0, 0, 1, 1, 1, 5, 5, 5, 0, 0],
+            [0, 0, 1, 1, 1, 5, 5, 5, 0, 0],
+            [0, 0, 1, 1, 1, 5, 5, 5, 0, 0],
+            [0, 0, 0, 0, 0, 5, 5, 5, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ],
+        dtype=np.uint8,
+    )
+    inner = np.array(
+        [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 1, 1, 1, 0, 0],
+            [0, 0, 1, 1, 1, 1, 0, 1, 0, 0],
+            [0, 0, 1, 0, 1, 1, 0, 1, 0, 0],
+            [0, 0, 1, 1, 1, 1, 0, 1, 0, 0],
+            [0, 0, 0, 0, 0, 1, 1, 1, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ],
+        dtype=bool,
+    )
+    foreground, medial = native_targets(ids[None], FINE, zero_is_background=True)
+    np.testing.assert_array_equal(foreground[0] == 1, (ids != 0) & ~inner)
+    assert (foreground >= 0).all()  # background and boundary are supervised zeros
+    assert (medial[0][ids == 0] == 0).all() and not medial[0][inner].any()
+    # With zero unknown, only the transition between the two touching IDs is known.
+    foreground, _ = native_targets(ids[None], FINE)
+    touching = [[row, col] for row in (3, 4, 5) for col in (4, 5)]
+    np.testing.assert_array_equal(np.argwhere(foreground[0] == 0), touching)
+    assert (foreground[0, 4, [3, 6]] == 1).all() and (foreground[0][ids == 0] == -1).all()
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_foreground_excludes_skimage_inner_boundary_on_random_volumes(seed):
+    segmentation = pytest.importorskip("skimage.segmentation")
+    rng = np.random.default_rng(seed)
+    ids = rng.integers(0, 4, (6, 12, 14)).astype(np.int32)
+    inner = segmentation.find_boundaries(ids, connectivity=1, mode="inner", background=0)
+    foreground, _ = native_targets(ids, (30, 6, 6), zero_is_background=True)
+    np.testing.assert_array_equal(foreground == 1, (ids != 0) & ~inner)
+    assert (foreground >= 0).all()
 
 
 def test_halo_normalizes_before_trimming_and_does_not_cross_holdout():
     ids = np.ones((120, 6, 6), dtype=np.uint16)
     ids[45:] = 2
     region = (slice(40, 44), slice(0, 6), slice(0, 6))
-    edge, medial = read_targets(ids, region, FINE, None, False)
-    assert not edge.any()  # no artificial boundary at either face of the output
+    foreground, medial = read_targets(ids, region, FINE, None, False)
+    assert (foreground == 1).all()  # no artificial boundary at either face of the output
     # The expanded Z range is [8, 76), so the maximum distance on ID 1 is 36 cells.
     np.testing.assert_allclose(medial[:, 0, 0], np.arange(4, 0, -1) / 36, atol=0.001)
-    edge, medial = read_targets(ids, region, FINE, (44, 100), False)
-    assert not edge.any() and (medial == -1).all()
+    foreground, medial = read_targets(ids, region, FINE, (44, 100), False)
+    assert (foreground == 1).all() and (medial == -1).all()
 
 
 def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
@@ -116,10 +173,10 @@ def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
         assert torch.equal(batch.targets, actual.targets)
         assert actual.targets.shape == (2, 2, 16, 16, 16)
         intensity = (actual.raw[:, 0] * 255).round()
-        assert torch.equal(actual.targets[:, 0], (intensity == 133) | (intensity == 134))
+        assert torch.equal(actual.targets[:, 0], (intensity != 133) & (intensity != 134))
         if index == 1:
             assert intensity.amin((1, 2, 3)).tolist() == [128, 129]
-            assert not actual.targets[:, 1][actual.targets[:, 0] == 1].any()
+            assert not actual.targets[:, 1][actual.targets[:, 0] == 0].any()
 
 
 @pytest.mark.parametrize(

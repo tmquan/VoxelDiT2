@@ -357,3 +357,21 @@ def test_panels_distinguish_real_exclusions_from_input_only_gaps():
     assert rows[0][0] == "Synthetic gap Z=2"
     assert rows[-1][:2] == ("Valid targets", "Black = excluded")
     assert rows[-1][2][:, :8].eq(0).all() and rows[-2][2].eq(255).all()
+
+
+def test_reconstruction_weights_scale_each_term_and_default_to_the_former_constants():
+    raw = torch.rand((2, 1, 4, 8, 8), generator=torch.Generator().manual_seed(0))
+
+    def model(state, t, pitch):
+        return 0.9 * state + 0.01
+
+    def run(**weights):
+        return flow_loss(model, raw, (8, 4, 4), (8, 8, 4), 8, 4, 12, **weights)[0]
+
+    unit = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    mse, mae, seam = (run(mse_weight=a, mae_weight=b, seam_weight=c) for a, b, c in unit)
+    assert min(mse, mae, seam) > 0
+    torch.testing.assert_close(run(), mse + 0.1 * mae + 0.05 * seam)
+    torch.testing.assert_close(
+        run(mse_weight=2, mae_weight=3, seam_weight=5), 2 * mse + 3 * mae + 5 * seam
+    )

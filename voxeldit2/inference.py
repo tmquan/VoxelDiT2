@@ -35,7 +35,7 @@ def main():
     parser.add_argument(
         "--segmentation",
         action="store_true",
-        help="Export 4 nm boundary and medial scores alongside main. Requires an SFT checkpoint.",
+        help="Export 4 nm foreground and medial scores alongside main. Requires an SFT checkpoint.",
     )
     parser.add_argument(
         "--spacing",

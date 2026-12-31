@@ -17,7 +17,7 @@ def predict_clean(model, state, t, spacing, *, return_segmentation=False):
     if return_segmentation:
         estimate, logits = model(state, t, spacing, return_segmentation=True)
         if logits.shape != (len(state), 2, *state.shape[-3:]):
-            raise ValueError("Expected boundary and medial logits on the fine grid")
+            raise ValueError("Expected foreground and medial logits on the fine grid")
     else:
         estimate = model(state, t, spacing)
     if estimate.shape != state.shape:
@@ -61,7 +61,7 @@ class VoxelDiT2(nn.Module):
         self.out = nn.Linear(width, patch**3)
         self.segmentation_heads = nn.ModuleDict()
         if segmentation:
-            self.segmentation_heads["boundary"] = nn.Linear(width, patch**3)
+            self.segmentation_heads["foreground"] = nn.Linear(width, patch**3)
             self.segmentation_heads["medial"] = nn.Linear(width, patch**3)
         for layer in (self.geometry, self.mod, self.out):
             nn.init.zeros_(layer.weight)

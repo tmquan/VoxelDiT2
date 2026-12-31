@@ -3,7 +3,7 @@
 VoxelDiT2 reconstructs electron microscopy (EM) on a **4 nm isotropic output
 grid** without a separate encoder or decoder. [CPT](#continued-pretraining-cpt)
 learns intensity reconstruction from raw images. [Joint fine-tuning](#joint-fine-tuning-sft)
-adds membrane boundary and soft distance-to-boundary predictions from the same
+adds instance foreground and soft distance-to-boundary predictions from the same
 transformer. Training and inference use local files only.
 
 ## Code map
@@ -23,7 +23,7 @@ mirrors the task. `from voxeldit2 import VoxelDiT2` remains the public model imp
 time or one per sample (`[B]` or `[B, 1]`), and a shared ZYX spacing triple
 or `[B, 3]` spacings in nanometres. With a joint model,
 `image, logits = model(x, t, spacing, return_segmentation=True)` also returns
-`[B, 2, Z, Y, X]` logits in boundary, medial order.
+`[B, 2, Z, Y, X]` logits in foreground, medial order.
 
 ## Environment setup
 
@@ -288,8 +288,9 @@ original **native label cells**, including fractional pitches. Labels are never
 resampled into 4 nm supervision. Validation scores the first native-input
 pass, not the synthetic reconstruction test.
 
-`train/loss = reconstruction_loss + 0.002 × boundary_loss + 0.005 × medial_loss`.
-The boundary loss averages masked binary cross-entropy and soft Dice loss.
+`train/loss = reconstruction_loss + foreground_weight × foreground_loss + medial_weight × medial_loss`.
+Both weights are `model.*` options set in `configs/iso4nm_sft.yaml`.
+The foreground loss averages masked binary cross-entropy and soft Dice loss.
 The medial loss uses Smooth L1 (`beta=0.1`). Each head averages over supported
 crops across ranks; unlabeled crops and unsupported targets contribute no
 segmentation loss. SFT selects `best.ckpt` by the lower **unweighted mean**
@@ -307,8 +308,9 @@ event logging. Additional checkpoints must use separate filenames from
 `best.ckpt` and `last.ckpt`. CPT requires its own atomic checkpoint I/O plugin.
 
 - **Training** (first step, every 10 steps, epoch and checkpoint boundaries, and final step): `train/loss`,
-`train/native_mae`, `train/seam` and `train/lr`. The reconstruction loss is valid native MSE +
-0.1 × valid native MAE + 0.05 × patch-boundary penalty, plus the weighted
+`train/native_mae`, `train/seam` and `train/lr`. The reconstruction loss is
+`mse_weight` × valid native MSE + `mae_weight` × valid native MAE + `seam_weight` ×
+patch-boundary penalty (`model.*` options; defaults 1, 0.1 and 0.05), plus the weighted
 rotation error on probe steps. `train/rotation_mae` averages only probes.
 `train/section_dropout_fraction` is the fraction of crops with a synthetic gap.
 - **Excluded targets**: `train/invalid_fraction` and `val/{dataset}/invalid_fraction`
@@ -348,7 +350,9 @@ the status log, not TensorBoard.
 
 After each SFT epoch, open **Images** for these paired train and validation tags:
 
-- `{stage}/{dataset}/membrane_boundary`: probability of a face-neighbor label change.
+- `{stage}/{dataset}/instance_foreground`: probability that a voxel lies inside an
+  instance. White is one. Black is zero: background, membrane and the instance voxels
+  that face a different label (scikit-image `find_boundaries` mode `inner`).
 - `{stage}/{dataset}/soft_distance_to_boundary`: zero at the boundary, one at the
   maximum supported distance within a visible component.
 
@@ -359,9 +363,12 @@ The `segmentation_legend` text card explains the score scales and sample step.
 Panels use a supported pair even when the first view is unlabeled or belongs
 to another rank. Unpaired groups such as FIB-SEM get reconstruction panels only.
 
-`boundary_loss`, `boundary_dice` (threshold 0.5), `medial_loss` and `medial_mae`
+`foreground_loss`, `foreground_dice` (threshold 0.5), `medial_loss` and `medial_mae`
 are logged under `train/`, `val/` and `val/{dataset}/` only where supported.
 `train/reconstruction_loss` reports the reconstruction term separately in SFT.
+The progress bar shows all-rank means, so its `loss` is the weighted sum of the
+all-rank terms rather than one rank's value. During SFT it also shows
+`foreground_loss` and `medial_loss` from the most recent step that drew a labeled crop.
 
 ## What is supervised
 
@@ -472,7 +479,7 @@ python -m voxeldit2.inference data/SNEMI3D/AC3_cc_inputs.h5 outputs/AC3_joint.h5
 ```
 
 `--segmentation` defaults to `outputs/sft_lightning/best.ckpt`, then its `last.ckpt`.
-It writes `main`, `boundary` and `medial` in one HDF5 file, using roughly three
+It writes `main`, `foreground` and `medial` in one HDF5 file, using roughly three
 times the space. Divide the two uint8 score maps by 255 to recover scores in
 `[0,1]`. They come from `t=1` even in multistep inference; only `main` receives
 measurement correction. These maps are not instance IDs or binary skeletons.

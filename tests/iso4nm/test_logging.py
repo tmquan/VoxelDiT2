@@ -8,6 +8,7 @@ import pytest
 import torch
 from pytorch_lightning.callbacks import RichProgressBar
 from pytorch_lightning.loggers import TensorBoardLogger
+from pytorch_lightning.strategies import SingleDeviceStrategy
 
 from voxeldit2 import VoxelDiT2
 from voxeldit2.iso4nm.callbacks import CPTLogging, capture_panel, log_panel
@@ -118,6 +119,36 @@ def test_lightning_rich_bar_keeps_redirected_stdout_plain(fit, monkeypatch, caps
     assert "loss:" in display and "native_mae:" in display and "lr:" in display
     assert "step=1/1" in log and "Saved " in log
     assert "\x1b" not in log and "Epoch" not in log
+
+
+def test_rich_bar_shows_segmentation_losses(sft_cfg, fit, monkeypatch, capsys):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLUMNS", "240")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    refresh = RichProgressBar.refresh
+    monkeypatch.setattr(
+        RichProgressBar, "refresh", lambda self, hard=False: refresh(self, hard=True)
+    )
+    fit()
+    _, display = capsys.readouterr()
+    assert "loss:" in display and "native_mae:" in display and "lr:" in display
+    assert "foreground_loss:" in display and "medial_loss:" in display
+
+
+def test_bar_loss_and_mae_are_means_over_ranks(sft_cfg, fit, monkeypatch):
+    seen = []
+
+    def reduce(self, tensor, *args, reduce_op="mean", **kwargs):
+        if reduce_op == "mean" and tensor.shape == (2,):
+            seen.append(tensor.clone())
+            return tensor + 1  # stand in for ranks whose own values differ
+        return tensor
+
+    monkeypatch.setattr(SingleDeviceStrategy, "reduce", reduce)
+    bar = fit().trainer.progress_bar_metrics
+    (local,) = seen
+    assert bar["loss"] == pytest.approx(local[0].item() + 1)
+    assert bar["native_mae"] == pytest.approx(local[1].item() + 1)
 
 
 def test_logger_can_be_disabled_without_disabling_best_selection(cfg, tmp_path, fit):

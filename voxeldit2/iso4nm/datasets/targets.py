@@ -88,7 +88,13 @@ def _components(labels):
 
 
 def native_targets(ids, spacing, *, zero_is_background=False):
-    """Return boundary and normalized distance on the original, unrotated ZYX grid."""
+    """Return foreground and normalized distance on the original, unrotated ZYX grid.
+
+    Foreground is one inside an instance and zero on its boundary and on known
+    background. The boundary is every instance voxel with a face neighbor of a
+    different known ID. Over known IDs it equals ``skimage.segmentation.
+    find_boundaries(ids, connectivity=1, mode="inner", background=0)``.
+    """
     from scipy.ndimage import distance_transform_edt
 
     # Never cast large instance IDs through floating point. Unsigned all-ones is void.
@@ -106,10 +112,16 @@ def native_targets(ids, spacing, *, zero_is_background=False):
         keep[1:] &= valid[:-1]
         keep[:-1] &= valid[1:]
 
+    foreground = ~boundary
+    if zero_is_background:
+        # Mode "inner" outlines instances from the inside. Background is not an
+        # instance: it needs no outline of its own and is never foreground.
+        boundary &= ids != 0
+        foreground &= ids != 0
     # A known transition still proves a boundary even if another face touches void.
     support |= boundary
     targets = np.full((2, *ids.shape), -1, dtype=np.float16)
-    targets[0, support] = boundary[support]
+    targets[0, support] = foreground[support]
     if zero_is_background:
         targets[1, support & (ids == 0)] = 0
     if not boundary.any():

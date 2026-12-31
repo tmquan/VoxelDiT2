@@ -38,7 +38,7 @@ def test_segmentation_preview_keeps_mask_and_color_separate_from_valid_zero():
     log_segmentation(writer, 500, "val", "EM", panel, sample_step=500)
     calls = writer.add_image.call_args_list
     assert [call.args[0] for call in calls] == [
-        "val/EM/membrane_boundary",
+        "val/EM/instance_foreground",
         "val/EM/soft_distance_to_boundary",
     ]
     for call in calls:
@@ -59,17 +59,17 @@ def test_both_segmentation_images_are_logged_from_paired_crops_only(sft_cfg, tmp
     fit(steps=3)
     log = events()
     for stage in ("train", "val"):
-        for tag in ("input_above_prediction", "membrane_boundary", "soft_distance_to_boundary"):
+        for tag in ("input_above_prediction", "instance_foreground", "soft_distance_to_boundary"):
             images = log.Images(f"{stage}/EM/{tag}")
             assert [im.step for im in images] == [2, 3]
         assert len(log.Tensors(f"{stage}/EM/segmentation_legend/text_summary")) == 2
-    for metric in ("boundary_dice", "medial_mae", "boundary_loss", "medial_loss"):
+    for metric in ("foreground_dice", "medial_mae", "foreground_loss", "medial_loss"):
         assert [s.step for s in log.Scalars(f"val/EM/{metric}")] == [2, 3]
     losses = [s.value for s in log.Scalars("val/mean_segmentation_loss")]
     expected = [
         (b.value + m.value) / 2
         for b, m in zip(
-            log.Scalars("val/boundary_loss"), log.Scalars("val/medial_loss"), strict=True
+            log.Scalars("val/foreground_loss"), log.Scalars("val/medial_loss"), strict=True
         )
     ]
     assert losses == pytest.approx(expected)
@@ -99,9 +99,9 @@ def test_joint_export_preserves_main_and_uses_uncorrected_t1_scores(
     predict_volume(model, src, joint, 16, steps=3, segmentation=True)
     assert len(calls) > 1 and set(calls) == {1}
     with h5py.File(plain, "r") as a, h5py.File(joint, "r") as b:
-        assert set(a) == {"main"} and set(b) == {"main", "boundary", "medial"}
+        assert set(a) == {"main"} and set(b) == {"main", "foreground", "medial"}
         np.testing.assert_array_equal(a["main"][:], b["main"][:])
-        for key, value in (("boundary", 30), ("medial", 225)):
+        for key, value in (("foreground", 30), ("medial", 225)):
             ds = b[key]
             assert ds.dtype == np.uint8 and ds.shape == b["main"].shape == (38, 18, 17)
             assert ds.attrs["complete"] and not ds.attrs["measurement_consistency"]

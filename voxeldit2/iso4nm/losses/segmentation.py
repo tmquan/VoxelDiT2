@@ -9,10 +9,10 @@ from ..transforms import measured
 
 
 class SegmentationStats(NamedTuple):
-    """Per-head sums over supported crops, in boundary, medial order."""
+    """Per-head sums over supported crops, in foreground, medial order."""
 
     losses: torch.Tensor
-    scores: torch.Tensor  # hard boundary Dice, medial MAE
+    scores: torch.Tensor  # hard foreground Dice, medial MAE
     counts: torch.Tensor
 
     def detached(self):
@@ -29,7 +29,7 @@ class SegmentationStats(NamedTuple):
 
     def metrics(self, prefix):
         metrics = {}
-        for i, (head, metric) in enumerate((("boundary", "dice"), ("medial", "mae"))):
+        for i, (head, metric) in enumerate((("foreground", "dice"), ("medial", "mae"))):
             if self.counts[i] > 0:
                 metrics[f"{prefix}/{head}_loss"] = self.losses[i] / self.counts[i]
                 metrics[f"{prefix}/{head}_{metric}"] = self.scores[i] / self.counts[i]
@@ -55,24 +55,24 @@ def segmentation_loss(logits, targets, spacing, valid, *, on_prediction=None):
         if on_prediction is not None:
             on_prediction(fine.detach(), native.detach(), target, keep)
 
-        edge, medial = native.unbind(1)
-        boundary, distance = target.float().clamp_min(0).unbind(1)
-        edge_valid, medial_valid = keep.unbind(1)
+        mask, medial = native.unbind(1)
+        foreground, distance = target.float().clamp_min(0).unbind(1)
+        mask_valid, medial_valid = keep.unbind(1)
         sizes = keep.sum((-3, -2, -1))
-        edge_n, medial_n = sizes.clamp_min(1).unbind(1)
+        mask_n, medial_n = sizes.clamp_min(1).unbind(1)
         # The projected probabilities (not the logits) are the native observations.
         # Avoid a device-side BCE assertion on a failed rank; report NaNs collectively.
-        bce = F.binary_cross_entropy(edge.nan_to_num().clamp(0, 1), boundary, reduction="none")
-        bce = (bce * edge_valid).sum((-3, -2, -1)) / edge_n
-        edge_loss = 0.5 * (bce + 1 - _dice(edge, boundary, edge_valid))
+        bce = F.binary_cross_entropy(mask.nan_to_num().clamp(0, 1), foreground, reduction="none")
+        bce = (bce * mask_valid).sum((-3, -2, -1)) / mask_n
+        mask_loss = 0.5 * (bce + 1 - _dice(mask, foreground, mask_valid))
         regression = F.smooth_l1_loss(medial, distance, beta=0.1, reduction="none")
         medial_loss = (regression * medial_valid).sum((-3, -2, -1)) / medial_n
         present = sizes > 0
-        losses = torch.stack((edge_loss, medial_loss), dim=1)
+        losses = torch.stack((mask_loss, medial_loss), dim=1)
         losses = (losses * present).sum(0).masked_fill(~torch.isfinite(logits).all(), torch.nan)
 
         with torch.no_grad():
-            dice = _dice((edge >= 0.5).float(), boundary, edge_valid)
+            dice = _dice((mask >= 0.5).float(), foreground, mask_valid)
             mae = ((medial - distance).abs() * medial_valid).sum((-3, -2, -1)) / medial_n
             scores = (torch.stack((dice, mae), dim=1) * present).sum(0)
         return SegmentationStats(losses, scores, present.sum(0).float())

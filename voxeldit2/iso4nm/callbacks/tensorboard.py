@@ -78,7 +78,7 @@ def log_segmentation(writer, step, stage, name, panel, *, sample_step):
     excluded = (240, 88, 139)
     for (key, title, colors), maps in zip(
         (
-            ("membrane_boundary", "Membrane boundary", [(5, 13, 26), (95, 247, 211)]),
+            ("instance_foreground", "Instance foreground", [(0, 0, 0), (255, 255, 255)]),
             (
                 "soft_distance_to_boundary",
                 "Soft distance to boundary",
@@ -129,8 +129,9 @@ def log_segmentation(writer, step, stage, name, panel, *, sample_step):
         f"Sample step {sample_step:,} · Native ZYX {pitch} nm. Rows: XY, XZ, YZ. "
         "Measured EM is the reference; predictions use t=1. Native mean averages the 4 nm "
         "scores over each fully covered acquisition voxel before loss. Pink targets are ignored. "
-        "Membrane boundary marks both sides of instance transitions. Soft distance is zero "
-        "on the boundary and one at the visible component's maximum distance.",
+        "Instance foreground is one (white) inside an instance and zero (black) on its "
+        "boundary and on background. Soft distance is zero on the boundary and one at the "
+        "visible component's maximum distance.",
         step,
     )
 
@@ -285,7 +286,7 @@ class CPTLogging(pl.Callback):
             if SFT_MONITOR in metrics:
                 self.report(
                     f"{self.validation_label} mean_segmentation_loss={metrics[SFT_MONITOR]:.6f} "
-                    f"boundary_dice={metrics['val/boundary_dice']:.5f} "
+                    f"foreground_dice={metrics['val/foreground_dice']:.5f} "
                     f"medial_mae={metrics['val/medial_mae']:.5f}"
                 )
 

@@ -144,7 +144,7 @@ def _output(destination, shape, segmentation):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=destination.parent, suffix=".partial") as tmp:
         with h5py.File(tmp.name, "w") as out:
-            names = ("main", "boundary", "medial") if segmentation else ("main",)
+            names = ("main", "foreground", "medial") if segmentation else ("main",)
             datasets = [out.create_dataset(name, shape, dtype="u1", chunks=True) for name in names]
             size = sum(
                 math.prod(math.ceil(n / k) * k for n, k in zip(shape, ds.chunks, strict=True))

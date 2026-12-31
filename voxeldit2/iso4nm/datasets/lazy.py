@@ -28,7 +28,7 @@ class CropBatch(NamedTuple):
     observed: Sequence[float]
     valid: torch.Tensor | None
     section_axes: Sequence[int]
-    targets: torch.Tensor | None = None  # native [B, boundary/medial, Z, Y, X]; -1 is ignored
+    targets: torch.Tensor | None = None  # native [B, foreground/medial, Z, Y, X]; -1 is ignored
 
 
 class Candidates(NamedTuple):
@@ -327,11 +327,11 @@ class Crops(Dataset):
                         path = self._source(index)[1]
                         coverage[path] = coverage.get(path, 0) + self._coverage(batch)
         if coverage:
-            print(f"  {len(coverage)} paired images; supported native boundary / medial voxels:")
+            print(f"  {len(coverage)} paired images; supported native foreground / medial voxels:")
             for path, counts in coverage.items():
                 print(f"  {path.relative_to(self.root)}: {counts[0]:,} / {counts[1]:,}")
                 if not counts[0]:
-                    raise ValueError(f"No labeled boundary support sampled for {path}")
+                    raise ValueError(f"No labeled foreground support sampled for {path}")
             if not any(counts[1] for counts in coverage.values()):
                 raise ValueError("No supported medial targets sampled in this split")
 

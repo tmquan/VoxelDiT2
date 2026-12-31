@@ -9,7 +9,10 @@
   Use `--model.init=null` on a fresh `fit` to train from scratch.
 - **SFT:** supervised fine-tuning of the reconstruction model with two additional
   outputs trained on [paired native instance labels](DATASETS.md#sft-label-pairs).
-- **Membrane boundary:** both sides of a change in known instance ID along a voxel face.
+- **Instance foreground:** one inside an instance; zero on known background and on the
+  boundary.
+- **Boundary:** instance voxels with a different known ID across a voxel face
+  (scikit-image `find_boundaries` mode `inner`).
 - **Medial score:** physical distance to the boundary normalized within each
   visible connected component. It is a soft field, not a binary skeleton.
 - **AR:** coarse-to-fine refinement. The same transformer passes a correction

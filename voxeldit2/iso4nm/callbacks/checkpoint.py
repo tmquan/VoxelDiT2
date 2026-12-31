@@ -64,7 +64,7 @@ class BestCheckpoint(ModelCheckpoint):
         data = trainer.datamodule
         if (
             saved.get(type(data).__qualname__) != data.state_dict()
-            or saved.get("hyper_parameters") != dict(pl_module.hparams)
+            or pl_module.saved_hparams(saved.get("hyper_parameters")) != dict(pl_module.hparams)
             or state.get("monitor") != self.monitor
             or state.get("dirpath") != self.dirpath
             or score is None

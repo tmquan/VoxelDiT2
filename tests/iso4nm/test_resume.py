@@ -235,3 +235,24 @@ def test_cpu_resume_rejects_conflicts_and_changed_inputs(cfg, tmp_path, fit, eve
     training = max(log.Images("train/EM/input_above_prediction"), key=lambda e: e.step)
     assert val.step == training.step == 2
     assert val.width == training.width and training.height > val.height
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_resume_reads_checkpoints_saved_before_reconstruction_weights_were_options(
+    cfg, tmp_path, fit, changed
+):
+    fit()
+    for name in ("last.ckpt", "best.ckpt"):
+        path = tmp_path / "run" / name
+        ckpt = torch.load(path, weights_only=True)
+        for key in ("mse_weight", "mae_weight", "seam_weight"):
+            del ckpt["hyper_parameters"][key]
+        torch.save(ckpt, path)
+    if changed:
+        cfg["model"]["mae_weight"] = 0.2
+        with pytest.raises(ValueError, match="Resume config changed|Incompatible validation"):
+            fit(steps=2, resume=True)
+    else:
+        fit(steps=2, resume=True)
+        saved = torch.load(tmp_path / "run" / "last.ckpt", weights_only=True)
+        assert saved["global_step"] == 2 and saved["hyper_parameters"]["mae_weight"] == 0.1

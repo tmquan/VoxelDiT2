@@ -59,6 +59,9 @@ def flow_loss(
     valid=None,
     section_axes=0,
     section_dropout=0.0,
+    mse_weight=1.0,
+    mae_weight=0.1,
+    seam_weight=0.05,
     rotation_weight=0.0,
     rotation_plane=0,
     on_prediction=None,
@@ -105,6 +108,6 @@ def flow_loss(
     rotation = pred.new_zeros(())
     if rotation_weight:
         rotation = valid_mean((pred[:1] - reference).abs(), fine_mask[:1])
-    loss = mse + 0.1 * mae + 0.05 * seam + rotation_weight * rotation
+    loss = mse_weight * mse + mae_weight * mae + seam_weight * seam + rotation_weight * rotation
     result = loss, mae.detach(), seam.detach(), rotation.detach(), (dropped >= 0).float().mean()
     return (result, logits) if return_segmentation else result

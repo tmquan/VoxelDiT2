@@ -26,6 +26,9 @@ def lr_factor(step, warmup, schedule_steps):
     return warm * (0.55 + 0.45 * math.cos(math.pi * progress))
 
 
+# The reconstruction loss used these constants before they became options.
+LEGACY_WEIGHTS = {"mse_weight": 1.0, "mae_weight": 0.1, "seam_weight": 0.05}
+
 class VoxelDiT2CPTModule(pl.LightningModule):
     def __init__(
         self,
@@ -41,11 +44,14 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         lr: float = 5e-5,
         warmup: int = 1000,
         section_dropout: float = 0.1,
+        mse_weight: float = 1.0,
+        mae_weight: float = 0.1,
+        seam_weight: float = 0.05,
         rotation_every: int = 4,
         rotation_weight: float = 0.01,
         val_diffusion_steps: int = 1,
         segmentation: bool = False,
-        boundary_weight: float = 0.002,
+        foreground_weight: float = 0.002,
         medial_weight: float = 0.005,
     ):
         super().__init__()
@@ -56,20 +62,26 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             raise ValueError("Expected positive finite lr and nonnegative warmup and seed")
         if not 0 <= section_dropout <= 1:
             raise ValueError("section_dropout must be a probability in [0, 1]")
+        if any(not math.isfinite(w) or w < 0 for w in (mse_weight, mae_weight, seam_weight)):
+            raise ValueError("mse_weight, mae_weight and seam_weight must be finite and >= 0")
         if not math.isfinite(rotation_weight) or rotation_weight < 0:
             raise ValueError("rotation_weight must be finite and nonnegative")
         if rotation_every < 1 or val_diffusion_steps < 1:
             raise ValueError("rotation_every and val_diffusion_steps must be positive")
-        if any(not math.isfinite(w) or w < 0 for w in (boundary_weight, medial_weight)):
+        if any(not math.isfinite(w) or w < 0 for w in (foreground_weight, medial_weight)):
             raise ValueError("Segmentation weights must be finite and nonnegative")
         # Keep the exact saved hyperparameter contract for reconstruction-only checkpoints.
-        ignore = [] if segmentation else ["segmentation", "boundary_weight", "medial_weight"]
+        ignore = [] if segmentation else ["segmentation", "foreground_weight", "medial_weight"]
         self.save_hyperparameters(ignore=ignore, logger=False)
         self.model = VoxelDiT2(patch, width, depth, heads, ar, checkpointing, segmentation)
         self.schedule_steps = None
         self._initialized = False
         self._previewed = set()
         self._seg_previewed = set()
+
+    def saved_hparams(self, saved):
+        """Read hyperparameters saved before the reconstruction weights became options."""
+        return {**LEGACY_WEIGHTS, **(saved or {})}
 
     def forward(self, x, t, spacing, *, return_segmentation=False):
         return self.model(x, t, spacing, return_segmentation=return_segmentation)
@@ -153,10 +165,11 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         totals = self.trainer.strategy.reduce(local.detached(), reduce_op="sum")
         global_stats = SegmentationStats(*totals)
         # DDP averages gradients over all ranks, including those with no annotations.
-        boundary, medial = local.losses * self.trainer.world_size / global_stats.counts.clamp_min(1)
+        scale = self.trainer.world_size / global_stats.counts.clamp_min(1)
+        foreground, medial = local.losses * scale
         loss = (
             reconstruction
-            + self.hparams.boundary_weight * boundary
+            + self.hparams.foreground_weight * foreground
             + self.hparams.medial_weight * medial
         )
         metrics = global_stats.metrics("train")
@@ -203,6 +216,9 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             valid=batch.valid,
             section_axes=batch.section_axes,
             section_dropout=hp.section_dropout,
+            mse_weight=hp.mse_weight,
+            mae_weight=hp.mae_weight,
+            seam_weight=hp.seam_weight,
             rotation_weight=weight,
             rotation_plane=probe - 1,
             on_prediction=capture if want_preview else None,
@@ -225,8 +241,19 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         if not ok.item():
             raise FloatingPointError(f"Non-finite loss at step {step}")
         lr = self.optimizers(use_pl_optimizer=False).param_groups[0]["lr"]
+        # A rank's own loss has no segmentation term on an unlabeled crop and a rescaled
+        # one otherwise. Its mean over ranks is the weighted sum of the all-rank terms.
+        shown = torch.stack((loss.detach().float(), mae.float()))
+        shown = self.trainer.strategy.reduce(shown, reduce_op="mean")
+        bar = {"step": step, "loss": shown[0], "native_mae": shown[1]}
+        # All-rank means over supported crops. The bar keeps the previous value on
+        # a step where no rank drew a labeled crop.
+        for head in ("foreground", "medial"):
+            if f"train/{head}_loss" in metrics:
+                bar[f"{head}_loss"] = metrics[f"train/{head}_loss"]
+        bar["lr"] = lr
         self.log_dict(
-            {"step": step, "loss": loss, "native_mae": mae, "lr": lr},
+            bar,
             on_step=True,
             on_epoch=False,
             prog_bar=True,
@@ -338,7 +365,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             return
         stats = SegmentationStats(*self._val_segmentation)
         if not stats.counts.all():
-            raise ValueError("Validation requires supported boundary and medial targets")
+            raise ValueError("Validation requires supported foreground and medial targets")
         metrics = stats.metrics("val")
         metrics[SFT_MONITOR] = (stats.losses / stats.counts).mean()
         self.log_dict(metrics, on_epoch=True, sync_dist=True, logger=bool(self.logger))
@@ -354,7 +381,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
 
     def on_load_checkpoint(self, checkpoint):
         self._initialized = True
-        saved = checkpoint["hyper_parameters"]
+        saved = self.saved_hparams(checkpoint["hyper_parameters"])
         if saved.get("segmentation", False) != bool(self.model.segmentation_heads):
             raise ValueError("Resume config changed: segmentation")
         for key, value in self.hparams.items():
