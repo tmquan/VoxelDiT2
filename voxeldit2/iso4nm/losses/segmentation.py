@@ -14,6 +14,7 @@ class SegmentationStats(NamedTuple):
     losses: torch.Tensor
     scores: torch.Tensor  # hard foreground Dice, medial MAE
     counts: torch.Tensor
+    seams: torch.Tensor  # steps at patch faces beyond the slope beside them
 
     def detached(self):
         return torch.stack(self).detach()
@@ -25,7 +26,7 @@ class SegmentationStats(NamedTuple):
         zeros = torch.stack(
             [sum(p.flatten()[0] for p in head.parameters()) * 0 for head in heads.values()]
         )
-        return cls(zeros, torch.zeros_like(zeros), torch.zeros_like(zeros))
+        return cls(zeros, torch.zeros_like(zeros), torch.zeros_like(zeros), zeros)
 
     def metrics(self, prefix):
         metrics = {}
@@ -33,6 +34,7 @@ class SegmentationStats(NamedTuple):
             if self.counts[i] > 0:
                 metrics[f"{prefix}/{head}_loss"] = self.losses[i] / self.counts[i]
                 metrics[f"{prefix}/{head}_{metric}"] = self.scores[i] / self.counts[i]
+                metrics[f"{prefix}/{head}_seam"] = self.seams[i] / self.counts[i]
         return metrics
 
 
@@ -43,7 +45,25 @@ def _dice(pred, truth, valid):
     return (2 * overlap + 1e-6) / (mass + 1e-6)
 
 
-def segmentation_loss(logits, targets, spacing, valid, *, on_prediction=None):
+def face_seams(fine, patch):
+    """Mean squared step at patch faces, per sample and channel, beyond the slope beside it.
+
+    The labels cannot say where a patch ends. A ramp that crosses a face costs nothing;
+    a step that only the face explains does.
+    """
+    if patch < 2 or fine.size(-1) < 2 * patch:
+        return fine.new_zeros(fine.shape[:2])
+    terms = []
+    for axis in (-3, -2, -1):
+        lines = fine.movedim(axis, -1)
+        before, last = lines[..., patch - 2 : -2 : patch], lines[..., patch - 1 : -1 : patch]
+        first, after = lines[..., patch::patch], lines[..., patch + 1 :: patch]
+        excess = (first - last) - 0.5 * ((last - before) + (after - first))
+        terms.append(excess.square().mean((-3, -2, -1)))
+    return torch.stack(terms).mean(0)
+
+
+def segmentation_loss(logits, targets, spacing, valid, *, patch=0, on_prediction=None):
     """Compute masked losses per native crop, leaving cross-rank normalization to Lightning."""
     with torch.autocast(logits.device.type, enabled=False):
         fine = logits.float().sigmoid()
@@ -70,9 +90,10 @@ def segmentation_loss(logits, targets, spacing, valid, *, on_prediction=None):
         present = sizes > 0
         losses = torch.stack((mask_loss, medial_loss), dim=1)
         losses = (losses * present).sum(0).masked_fill(~torch.isfinite(logits).all(), torch.nan)
+        seams = (face_seams(fine, patch) * present).sum(0)
 
         with torch.no_grad():
             dice = _dice((mask >= 0.5).float(), foreground, mask_valid)
             mae = ((medial - distance).abs() * medial_valid).sum((-3, -2, -1)) / medial_n
             scores = (torch.stack((dice, mae), dim=1) * present).sum(0)
-        return SegmentationStats(losses, scores, present.sum(0).float())
+        return SegmentationStats(losses, scores, present.sum(0).float(), seams)

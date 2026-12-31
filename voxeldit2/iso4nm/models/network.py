@@ -60,6 +60,8 @@ class VoxelDiT2(nn.Module):
         self.mod = nn.Linear(width, 2 * width)
         self.out = nn.Linear(width, patch**3)
         self.segmentation_heads = nn.ModuleDict()
+        # While set, the heads learn from the backbone without sending it gradients.
+        self.detach_heads = False
         if segmentation:
             self.segmentation_heads["foreground"] = nn.Linear(width, patch**3)
             self.segmentation_heads["medial"] = nn.Linear(width, patch**3)
@@ -94,15 +96,17 @@ class VoxelDiT2(nn.Module):
         patch_tokens = tokens[:, self.context.size(1) :]
         features = self.norm(patch_tokens) * (1 + scale) + shift
 
-        def readout(head):
+        def readout(head, source):
             volume = rearrange(
-                head(features), "b (z y x) (pz py px) -> b 1 (z pz) (y py) (x px)", **axes
+                head(source), "b (z y x) (pz py px) -> b 1 (z pz) (y py) (x px)", **axes
             )
             return volume[..., :side, :side, :side]
 
-        reconstruction = x + 0.5 * readout(self.out).float()
+        reconstruction = x + 0.5 * readout(self.out, features).float()
         if return_segmentation:
-            logits = torch.cat([readout(head) for head in self.segmentation_heads.values()], dim=1)
+            source = features.detach() if self.detach_heads else features
+            heads = self.segmentation_heads.values()
+            logits = torch.cat([readout(head, source) for head in heads], dim=1)
             return reconstruction, logits
         return reconstruction
 

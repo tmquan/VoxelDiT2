@@ -23,6 +23,7 @@ from .targets import (
     read_labels,
     read_targets,
     resolve_targets,
+    stored_targets,
 )
 
 _FLIP_AXES = tuple(axes for n in range(4) for axes in combinations(range(3), n))
@@ -143,6 +144,7 @@ def _crop(
     spacing=None,
     zero_is_background=False,
     defer=False,
+    stored=None,
 ):
     region = None
 
@@ -155,6 +157,9 @@ def _crop(
     sample = _select(draw, low, validation_shape, source)
     if labels is None:
         return sample
+    if stored is not None:
+        # Whole-volume targets were computed once. A crop of them needs no distance transform.
+        return (*sample, *stored[(slice(None), *region)])
     # Only the accepted draw incurs a label read and a distance transform.
     if defer:
         return (*sample, read_labels(labels, region, spacing, exclude_z, zero_is_background))
@@ -228,6 +233,7 @@ class Crops(Dataset):
         self.side = cfg["crop"]
         self.seed = cfg["seed"]
         self.gpu_targets = bool(cfg.get("gpu_targets", False))
+        cache = cfg.get("target_cache")
         self.root = Path(cfg["data_root"]).expanduser()
         self.manifest = {}
         self.groups = []
@@ -284,6 +290,18 @@ class Crops(Dataset):
                             spacing,
                             spec.get("zero_is_background", False),
                         )
+                        # Stored targets see the whole volume, so they cannot honor a holdout.
+                        if cache and not (training and spec.get("exclude_z")):
+                            found = stored_targets(
+                                cache,
+                                self.root,
+                                entry["label"]["path"],
+                                raw.shape,
+                                spacing,
+                                spec.get("zero_is_background", False),
+                            )
+                            if found is not None:
+                                entry["label"]["targets"] = str(found)
                     self.manifest[str(path.relative_to(self.root))] = entry
             self.groups.append((name, spec, files))
         if not self.groups:
@@ -305,7 +323,9 @@ class Crops(Dataset):
         covered = None if self.training else native_shape(self.side, entry["spacing"], cover=False)
         label = entry.get("label")
         label_file = h5py.File(self.root / label["path"], "r") if label else nullcontext()
-        with label_file as lf, h5py.File(path, "r") as f:
+        stored = label.get("targets") if label else None
+        target_file = h5py.File(stored, "r") if stored else nullcontext()
+        with label_file as lf, target_file as tf, h5py.File(path, "r") as f:
             raw = f["main"]
             labels = lf["main"] if lf is not None else None
             samples = [
@@ -319,7 +339,8 @@ class Crops(Dataset):
                     labels=labels,
                     spacing=entry["spacing"],
                     zero_is_background=spec.get("zero_is_background", False),
-                    defer=defer,
+                    defer=defer and tf is None,
+                    stored=tf["targets"] if tf is not None else None,
                 )
                 for _ in range(count)
             ]
@@ -375,7 +396,8 @@ class Crops(Dataset):
     def read_candidates(self, index):
         """Screen and read labeled crops in loader workers, including any crop retries.
 
-        Workers also compute the targets, unless ``gpu_targets`` leaves that to the device.
+        Workers also read stored targets, or compute them unless ``gpu_targets`` leaves
+        that to the device.
         """
         group, path, rng = self._source(index)
         entry = self.manifest[str(path.relative_to(self.root))]

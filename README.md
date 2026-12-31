@@ -246,11 +246,14 @@ The optimizer and schedule start at zero in `outputs/sft_lightning/`.
 Defaults: 480³, batch 2 per GPU, peak LR `1e-5`, 500 warmup steps, 20,000 updates.
 Use `--model.crop=240` for a smaller run. The output directory must be empty or absent.
 
-Check the pretrained weights and [label pairs](docs/DATASETS.md#sft-label-pairs)
-without fitting, then launch from the project root:
+Store the targets of the smaller labeled volumes once (`data.target_cache`; a
+changed label file or target definition makes them stale and the fit says so).
+Then check the pretrained weights and [label pairs](docs/DATASETS.md#sft-label-pairs)
+without fitting, and launch from the project root:
 
 ```bash
 conda activate voxel
+PYTHONPATH="$(pwd)" python scripts/precompute_targets.py -c configs/iso4nm_sft.yaml
 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$(pwd)" \
 python scripts/train.py fit -c configs/iso4nm_sft.yaml --check
 
@@ -288,8 +291,15 @@ original **native label cells**, including fractional pitches. Labels are never
 resampled into 4 nm supervision. Validation scores the first native-input
 pass, not the synthetic reconstruction test.
 
-`train/loss = reconstruction_loss + foreground_weight × foreground_loss + medial_weight × medial_loss`.
-Both weights are `model.*` options set in `configs/iso4nm_sft.yaml`.
+`train/loss = reconstruction_loss + foreground_weight × foreground_loss + medial_weight × medial_loss
++ foreground_seam_weight × foreground_seam + medial_seam_weight × medial_seam`.
+All weights are `model.*` options set in `configs/iso4nm_sft.yaml`. Set both
+head weights to zero for a reconstruction-only control with the same data.
+Each seam term is the mean squared step of a head's 4 nm score across the faces
+of the 16-voxel patches, beyond the slope on either side. Native labels cannot
+see those faces. For the first `model.segmentation_warmup` steps the heads learn
+from the token features without sending them gradients, so the new readouts do
+not disturb the pretrained reconstruction.
 The foreground loss averages masked binary cross-entropy and soft Dice loss.
 The medial loss uses Smooth L1 (`beta=0.1`). Each head averages over supported
 crops across ranks; unlabeled crops and unsupported targets contribute no
@@ -309,7 +319,7 @@ event logging. Additional checkpoints must use separate filenames from
 
 - **Training** (first step, every 10 steps, epoch and checkpoint boundaries, and final step): `train/loss`,
 `train/native_mae`, `train/seam` and `train/lr`. The reconstruction loss is
-`mse_weight` × valid native MSE + `mae_weight` × valid native MAE + `seam_weight` ×
+`mse_weight` × valid native MSE + `mae_weight` × valid native MAE + `reconstruction_seam_weight` ×
 patch-boundary penalty (`model.*` options; defaults 1, 0.1 and 0.05), plus the weighted
 rotation error on probe steps. `train/rotation_mae` averages only probes.
 `train/section_dropout_fraction` is the fraction of crops with a synthetic gap.

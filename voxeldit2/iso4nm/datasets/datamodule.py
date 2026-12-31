@@ -114,6 +114,7 @@ class CPTDataModule(pl.LightningDataModule):
         steps_per_epoch: int = 500,
         label_pairs: list[dict[str, str]] | None = None,
         gpu_targets: bool = False,
+        target_cache: str | None = None,
     ):
         super().__init__()
         validate_grid(crop)
@@ -125,6 +126,8 @@ class CPTDataModule(pl.LightningDataModule):
             )
         if type(gpu_targets) is not bool:
             raise ValueError("gpu_targets must be boolean")
+        if target_cache is not None and not target_cache.strip():
+            raise ValueError("target_cache must be a directory or null")
         self.save_hyperparameters(logger=False)
 
     def setup(self, stage):

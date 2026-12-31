@@ -28,8 +28,9 @@ def test_standalone_sft_config_and_joint_shape(monkeypatch, side):
     assert module.hparams.lr == 1e-5 and module.hparams.warmup == 500
     assert module.hparams.segmentation
     declared = yaml.safe_load(Path("configs/iso4nm_sft.yaml").read_text())["model"]
-    weights = ("mse_weight", "mae_weight", "seam_weight", "rotation_weight")
-    for key in (*weights, "foreground_weight", "medial_weight"):
+    weights = ("mse_weight", "mae_weight", "reconstruction_seam_weight", "rotation_weight")
+    seams = ("foreground_seam_weight", "medial_seam_weight", "segmentation_warmup")
+    for key in (*weights, "foreground_weight", "medial_weight", *seams):
         assert module.hparams[key] == declared[key]
     with torch.device("meta"):
         x = torch.empty(2, 1, side, side, side)

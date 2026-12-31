@@ -1,6 +1,7 @@
 """Native-grid targets, registration, and shared sampling for the two segmentation heads."""
 
 import importlib.util
+import os
 from itertools import product
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from voxeldit2.iso4nm.datasets.targets import (
     _local_thickness,
     native_targets,
     read_targets,
+    target_file,
+    write_target_file,
 )
 from voxeldit2.iso4nm.transforms import FINE
 
@@ -283,6 +286,32 @@ def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
         late = deferred.prepare(packed, device).normalized()
         assert torch.equal(late.targets.cpu(), paired[index].targets)
         assert torch.equal(late.raw.cpu(), paired[index].raw)
+
+
+def test_stored_targets_are_crops_of_the_whole_volume_and_must_be_current(sft_cfg, tmp_path):
+    labels, cache = tmp_path / "labels/train.h5", tmp_path / "targets"
+    data = {**sft_cfg["data"], "crop": 16, "seed": 42, "batch_size": 2}
+    path = write_target_file(labels, target_file(cache, "labels/train.h5"), FINE, False)
+    with h5py.File(labels, "r") as f, h5py.File(path, "r") as g:
+        whole = native_targets(f["main"][...], FINE, zero_is_background=False)
+        np.testing.assert_array_equal(g["targets"][...], whole)
+    live, stored = Crops(data, True), Crops({**data, "target_cache": str(cache)}, True)
+    assert stored.manifest["EM/train.h5"]["label"]["targets"] == str(path)
+    deferred = Crops({**data, "target_cache": str(cache), "gpu_targets": True}, True)
+    for index in range(4):
+        # The 128 nm halo covers this small volume, so both routes see the same instances.
+        assert torch.equal(stored[index].targets, live[index].targets)
+        assert torch.equal(stored[index].raw, live[index].raw)
+        # Stored targets are read by the workers and never wait for the device.
+        assert torch.is_tensor(deferred.read_candidates(index).crop.targets)
+    # Validation has its own label volume, with nothing stored for it.
+    assert "targets" not in Crops({**data, "target_cache": str(cache)}, False).manifest[
+        "EM/val.h5"
+    ]["label"]
+    stat = labels.stat()
+    os.utime(labels, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
+    with pytest.raises(ValueError, match="stale targets"):
+        Crops({**data, "target_cache": str(cache)}, True)
 
 
 @pytest.mark.parametrize(

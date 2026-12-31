@@ -245,7 +245,7 @@ def test_resume_reads_checkpoints_saved_before_reconstruction_weights_were_optio
     for name in ("last.ckpt", "best.ckpt"):
         path = tmp_path / "run" / name
         ckpt = torch.load(path, weights_only=True)
-        for key in ("mse_weight", "mae_weight", "seam_weight"):
+        for key in ("mse_weight", "mae_weight", "reconstruction_seam_weight"):
             del ckpt["hyper_parameters"][key]
         torch.save(ckpt, path)
     if changed:

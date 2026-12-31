@@ -65,6 +65,13 @@ storing full-volume target maps. Instance IDs never pass through floating point.
 With `data.gpu_targets: true` the workers transfer the label IDs instead, and
 each rank computes the same two targets on its GPU with cuCIM.
 
+`scripts/precompute_targets.py` stores both targets for every labeled volume
+below 1 G voxels under `data.target_cache`. The loader then crops them like the
+EM, with no distance transform during training. A stored volume sees all of
+itself instead of a crop with a halo, so thick instances near a crop face are
+no longer cut. Volumes that are larger, or that have an `exclude_z` holdout,
+keep their targets on the fly.
+
 **Instance foreground** is one inside an instance and zero everywhere else
 that is known: on background, and on the boundary, which is every instance
 voxel with a different known ID among its six face neighbors. Over known IDs

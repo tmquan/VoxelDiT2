@@ -1,6 +1,7 @@
 """Native instance supervision. A negative target means unknown, not a negative example."""
 
 import math
+import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -10,6 +11,7 @@ import torch
 
 HALO_NM = 128
 THICKNESS_LEVELS = 96  # radii tested per crop for the local thickness
+TARGET_VERSION = "foreground-inner/local-thickness-96-interpolated/1"  # names stored targets
 
 
 def label_paths(root, pairs):
@@ -272,3 +274,71 @@ def resolve_targets(labels):
             targets = targets.flip([axis + 1 for axis in item.flips])
         maps.append(targets)
     return torch.stack(maps)
+
+
+def target_file(cache, label):
+    """Where the targets of one label volume are stored, mirroring its path under data_root."""
+    return Path(cache).expanduser() / Path(label).with_suffix(".targets.h5")
+
+
+def _target_key(labels, spacing, zero_is_background):
+    stat = Path(labels).stat()
+    return {
+        "definition": TARGET_VERSION,
+        "label_bytes": stat.st_size,
+        "label_mtime_ns": stat.st_mtime_ns,
+        "spacing": [float(pitch) for pitch in spacing],
+        "zero_is_background": bool(zero_is_background),
+    }
+
+
+def write_target_file(labels, destination, spacing, zero_is_background, *, device=None):
+    """Compute both targets once for a whole label volume and store them for cropping.
+
+    A volume sees all of itself, so no instance is cut by a crop or its halo.
+    """
+    labels, destination = Path(labels), Path(destination)
+    key = _target_key(labels, spacing, zero_is_background)
+    with h5py.File(labels, "r") as f:
+        ids = f["main"][...]
+    if device is not None and torch.device(device).type == "cuda":
+        import cupy
+
+        with cupy.cuda.Device(torch.device(device).index or 0):
+            volume = cupy.asarray(ids)
+            targets = cupy.asnumpy(
+                native_targets(volume, spacing, zero_is_background=zero_is_background)
+            )
+            del volume
+            cupy.get_default_memory_pool().free_all_blocks()
+    else:
+        targets = native_targets(ids, spacing, zero_is_background=zero_is_background)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_name(destination.name + ".partial")
+    with h5py.File(partial, "w") as f:
+        chunks = (1, *(min(n, c) for n, c in zip(ids.shape, (16, 128, 128), strict=True)))
+        stored = f.create_dataset("targets", data=targets, chunks=chunks, compression="lzf")
+        for name, value in key.items():
+            stored.attrs[name] = value
+    # A reader never sees a half-written file.
+    os.replace(partial, destination)
+    return destination
+
+
+def stored_targets(cache, root, label, shape, spacing, zero_is_background):
+    """Return the target file of these labels, None if there is none. Reject a stale one."""
+    path = target_file(cache, label)
+    if not path.is_file():
+        return None
+    key = _target_key(Path(root) / label, spacing, zero_is_background)
+    with h5py.File(path, "r") as f:
+        stored = f.get("targets")
+        fresh = (
+            isinstance(stored, h5py.Dataset)
+            and stored.shape == (2, *shape)
+            and stored.dtype == np.float16
+            and all(np.array_equal(stored.attrs.get(name), value) for name, value in key.items())
+        )
+    if not fresh:
+        raise ValueError(f"{path}: stale targets; rerun scripts/precompute_targets.py")
+    return path

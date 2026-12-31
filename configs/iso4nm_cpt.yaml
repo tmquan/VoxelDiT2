@@ -25,9 +25,9 @@ model:
   lr: 0.00005
   warmup: 1000
   section_dropout: 0.1  # probability of hiding one intact interior input section
-  mse_weight: 1.0  # reconstruction loss: mse_weight × MSE + mae_weight × MAE + seam_weight × seam
+  mse_weight: 1.0  # reconstruction loss: mse_weight × MSE + mae_weight × MAE + reconstruction_seam_weight × seam
   mae_weight: 0.1
-  seam_weight: 0.05  # penalty on jumps of the correction across patch faces
+  reconstruction_seam_weight: 0.05  # penalty on jumps of the correction across patch faces
   rotation_every: 4  # check one crop per rank every N optimizer steps
   rotation_weight: 0.01  # 0 disables the training probe
   val_diffusion_steps: 1  # reverse Euler steps before a single measurement correction

@@ -27,7 +27,18 @@ def lr_factor(step, warmup, schedule_steps):
 
 
 # The reconstruction loss used these constants before they became options.
-LEGACY_WEIGHTS = {"mse_weight": 1.0, "mae_weight": 0.1, "seam_weight": 0.05}
+LEGACY_WEIGHTS = {"mse_weight": 1.0, "mae_weight": 0.1, "reconstruction_seam_weight": 0.05}
+# Joint checkpoints saved before these options had no seam terms and no head warmup.
+LEGACY_SEGMENTATION = {
+    "foreground_seam_weight": 0.0,
+    "medial_seam_weight": 0.0,
+    "segmentation_warmup": 0,
+}
+# Earlier names of today's options. One weight used to cover the seams of both heads.
+RENAMED = {
+    "seam_weight": ("reconstruction_seam_weight",),
+    "segmentation_seam_weight": ("foreground_seam_weight", "medial_seam_weight"),
+}
 
 class VoxelDiT2CPTModule(pl.LightningModule):
     def __init__(
@@ -46,13 +57,16 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         section_dropout: float = 0.1,
         mse_weight: float = 1.0,
         mae_weight: float = 0.1,
-        seam_weight: float = 0.05,
+        reconstruction_seam_weight: float = 0.05,
         rotation_every: int = 4,
         rotation_weight: float = 0.01,
         val_diffusion_steps: int = 1,
         segmentation: bool = False,
         foreground_weight: float = 0.002,
         medial_weight: float = 0.005,
+        foreground_seam_weight: float = 0.0,
+        medial_seam_weight: float = 0.0,
+        segmentation_warmup: int = 0,
     ):
         super().__init__()
         validate_crop(crop, patch, ar)
@@ -62,16 +76,19 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             raise ValueError("Expected positive finite lr and nonnegative warmup and seed")
         if not 0 <= section_dropout <= 1:
             raise ValueError("section_dropout must be a probability in [0, 1]")
-        if any(not math.isfinite(w) or w < 0 for w in (mse_weight, mae_weight, seam_weight)):
-            raise ValueError("mse_weight, mae_weight and seam_weight must be finite and >= 0")
+        weights = (mse_weight, mae_weight, reconstruction_seam_weight)
+        if any(not math.isfinite(w) or w < 0 for w in weights):
+            raise ValueError("Reconstruction weights must be finite and nonnegative")
         if not math.isfinite(rotation_weight) or rotation_weight < 0:
             raise ValueError("rotation_weight must be finite and nonnegative")
         if rotation_every < 1 or val_diffusion_steps < 1:
             raise ValueError("rotation_every and val_diffusion_steps must be positive")
-        if any(not math.isfinite(w) or w < 0 for w in (foreground_weight, medial_weight)):
-            raise ValueError("Segmentation weights must be finite and nonnegative")
+        weights = (foreground_weight, medial_weight, foreground_seam_weight, medial_seam_weight)
+        if any(not math.isfinite(w) or w < 0 for w in weights) or segmentation_warmup < 0:
+            raise ValueError("Segmentation weights and warmup must be finite and nonnegative")
         # Keep the exact saved hyperparameter contract for reconstruction-only checkpoints.
-        ignore = [] if segmentation else ["segmentation", "foreground_weight", "medial_weight"]
+        joint = ("segmentation", "foreground_weight", "medial_weight", *LEGACY_SEGMENTATION)
+        ignore = [] if segmentation else list(joint)
         self.save_hyperparameters(ignore=ignore, logger=False)
         self.model = VoxelDiT2(patch, width, depth, heads, ar, checkpointing, segmentation)
         self.schedule_steps = None
@@ -80,8 +97,14 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         self._seg_previewed = set()
 
     def saved_hparams(self, saved):
-        """Read hyperparameters saved before the reconstruction weights became options."""
-        return {**LEGACY_WEIGHTS, **(saved or {})}
+        """Read hyperparameters saved under earlier names or before they were options."""
+        saved = dict(saved or {})
+        for old, names in RENAMED.items():
+            if old in saved:
+                value = saved.pop(old)
+                saved.update({name: saved.get(name, value) for name in names})
+        legacy = LEGACY_SEGMENTATION if saved.get("segmentation", False) else {}
+        return {**LEGACY_WEIGHTS, **legacy, **saved}
 
     def forward(self, x, t, spacing, *, return_segmentation=False):
         return self.model(x, t, spacing, return_segmentation=return_segmentation)
@@ -157,7 +180,12 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             preview and self._interval_logging and not self.trainer.sanity_checking and self.logger
         )
         stats = segmentation_loss(
-            logits, crop.targets, crop.spacing, valid, on_prediction=capture if show else None
+            logits,
+            crop.targets,
+            crop.spacing,
+            valid,
+            patch=self.hparams.patch,
+            on_prediction=capture if show else None,
         )
         return stats, panel
 
@@ -167,10 +195,13 @@ class VoxelDiT2CPTModule(pl.LightningModule):
         # DDP averages gradients over all ranks, including those with no annotations.
         scale = self.trainer.world_size / global_stats.counts.clamp_min(1)
         foreground, medial = local.losses * scale
+        foreground_seam, medial_seam = local.seams * scale
         loss = (
             reconstruction
             + self.hparams.foreground_weight * foreground
             + self.hparams.medial_weight * medial
+            + self.hparams.foreground_seam_weight * foreground_seam
+            + self.hparams.medial_seam_weight * medial_seam
         )
         metrics = global_stats.metrics("train")
         metrics["train/reconstruction_loss"] = reconstruction.detach()
@@ -203,6 +234,9 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             and self.logger
             and batch.name not in self._previewed
         )
+        if self.model.segmentation_heads:
+            # New heads first fit the pretrained features; only then may they reshape them.
+            self.model.detach_heads = step <= hp.segmentation_warmup
         probe, remainder = divmod(step, hp.rotation_every)
         weight = hp.rotation_weight if remainder == 0 else 0
         result = flow_loss(
@@ -218,7 +252,7 @@ class VoxelDiT2CPTModule(pl.LightningModule):
             section_dropout=hp.section_dropout,
             mse_weight=hp.mse_weight,
             mae_weight=hp.mae_weight,
-            seam_weight=hp.seam_weight,
+            seam_weight=hp.reconstruction_seam_weight,
             rotation_weight=weight,
             rotation_plane=probe - 1,
             on_prediction=capture if want_preview else None,
@@ -284,7 +318,8 @@ class VoxelDiT2CPTModule(pl.LightningModule):
 
     def on_validation_epoch_start(self):
         if self.model.segmentation_heads:
-            self._val_segmentation = torch.zeros(3, 2, device=self.device)
+            fields = len(SegmentationStats._fields)
+            self._val_segmentation = torch.zeros(fields, 2, device=self.device)
 
     def validation_step(self, batch, batch_idx):
         """Each rank contributes its own views, including an empty shard when needed."""
