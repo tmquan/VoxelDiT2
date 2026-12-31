@@ -9,8 +9,7 @@ import numpy as np
 import torch
 
 HALO_NM = 128
-THICKNESS_LEVELS = 24  # radii tested per crop for the local thickness
-SHIFT_LIMIT = 64  # largest ball, in voxels, dilated by shifting instead of a distance transform
+THICKNESS_LEVELS = 96  # radii tested per crop for the local thickness
 
 
 def label_paths(root, pairs):
@@ -121,28 +120,15 @@ def _edt(mask, spacing, *, indices=False):
     return (distance, nearest) if indices else distance
 
 
-def _within(core, level, spacing):
-    """Voxels closer than ``level`` nm to a voxel of ``core``."""
-    steps = [np.arange(-int(level // pitch), int(level // pitch) + 1) for pitch in spacing]
-    grid = np.meshgrid(*(step * pitch for step, pitch in zip(steps, spacing)), indexing="ij")
-    offsets = np.argwhere(np.sqrt(sum(np.square(axis) for axis in grid)) < level)
-    if len(offsets) > SHIFT_LIMIT:
-        return _edt(~core, spacing) < level
-    # A few shifted copies are cheaper than a distance transform and give the same answer.
-    reached = _module(core).zeros_like(core)
-    for offset in (offsets - [len(step) // 2 for step in steps]).tolist():
-        src = tuple(slice(max(0, o), n + min(0, o)) for o, n in zip(offset, core.shape))
-        dst = tuple(slice(max(0, -o), n + min(0, -o)) for o, n in zip(offset, core.shape))
-        reached[dst] |= core[src]
-    return reached
-
-
 def _local_thickness(distance, spacing, levels=THICKNESS_LEVELS):
     """Radius of the largest inscribed ball that covers each voxel with a positive distance.
 
     A voxel at distance r from the boundary is the center of a ball of radius r inside its
-    instance. Radii are tested on a geometric ladder, so the result is a lower bound that
-    is exact at each voxel's own distance and at the largest distance of the crop.
+    instance. Radii are tested on a geometric ladder. A voxel covered at one radius but not
+    at the next has a thickness between the two. It is interpolated from how far the voxel
+    lies inside the smaller balls and outside the larger ones, as far as the larger balls
+    provably belong to its own instance. A center line with no deeper voxel in reach keeps
+    its own distance, so its soft distance stays one.
     """
     xp = _module(distance)
     radius = distance.copy()
@@ -152,18 +138,23 @@ def _local_thickness(distance, spacing, levels=THICKNESS_LEVELS):
     low, high = float(distance[inside].min()), float(distance.max())
     if low == high:
         return radius
-    # The first rung is every voxel's own ball, which `radius` already holds.
-    for level in np.geomspace(low, high, levels)[1:]:
+    # Every voxel is the center of its own ball, so the first radius covers them all.
+    below, covered, reach, size = low, inside, xp.zeros_like(distance), None
+    for level in np.geomspace(low, high, levels)[1:].clip(max=high):
         core = distance >= level
-        # A ball of this radius cannot reach beyond this margin around the deep voxels.
-        box = []
-        for axis, pitch in enumerate(spacing):
-            hits = xp.flatnonzero(core.any(axis=tuple(a for a in range(3) if a != axis)))
-            margin = math.ceil(level / pitch)
-            box.append(slice(max(0, int(hits[0]) - margin), int(hits[-1]) + margin + 1))
-        box = tuple(box)
-        part = radius[box]
-        part[_within(core[box], level, spacing) & inside[box] & (part < level)] = level
+        if (count := int(core.sum())) != size:
+            # The deep voxels only shrink: an equal count is the same set and the same map.
+            size, ahead = count, _edt(~core, spacing)
+        reached = inside & (ahead < level)
+        lost = covered & ~reached
+        slack, short, depth = below - reach[lost], ahead[lost] - level, distance[lost]
+        # Balls of two instances never overlap, so a deeper voxel nearer than depth + level
+        # is in this instance. Evidence from farther away fades out.
+        trust = xp.clip(1 - short / depth, 0, 1)
+        estimate = below + (level - below) * slack / (slack + short) * trust
+        radius[lost] = xp.maximum(radius[lost], estimate)
+        below, covered, reach = level, reached, ahead
+    radius[covered] = high
     return radius
 
 

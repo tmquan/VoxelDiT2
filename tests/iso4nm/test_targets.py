@@ -85,7 +85,7 @@ def test_soft_distance_is_one_on_every_center_line_and_zero_off_the_foreground()
 
 
 @pytest.mark.parametrize("spacing", [(4, 4, 4), (40, 4, 4), (30, 6, 6)])
-def test_local_thickness_is_the_largest_covering_ball_on_the_tested_radii(spacing):
+def test_local_thickness_is_the_largest_covering_ball_between_the_tested_radii(spacing):
     from scipy.ndimage import distance_transform_edt, gaussian_filter
 
     rng = np.random.default_rng(7)
@@ -96,13 +96,47 @@ def test_local_thickness_is_the_largest_covering_ball_on_the_tested_radii(spacin
     points = np.argwhere(np.ones_like(inside)) * spacing
     apart = np.sqrt(np.square(points[:, None] - points[None]).sum(-1))
     depth = distance.ravel()
-    expected = depth.copy()
-    for level in np.geomspace(depth[depth > 0].min(), depth.max(), 9)[1:]:
-        covered = ((apart < level) & (depth >= level)).any(1) & (depth > 0)
-        expected[covered] = np.maximum(expected[covered], level)
-    np.testing.assert_array_equal(radius.ravel(), expected)
+    ladder = np.geomspace(depth[depth > 0].min(), depth.max(), 9)
+    floor, ceiling, expected = depth.copy(), np.full_like(depth, ladder[-1]), depth.copy()
+    below, covered, reach = ladder[0], depth > 0, np.zeros_like(depth)
+    for level in ladder[1:]:
+        ahead = apart[:, depth >= level].min(1)
+        reached = (ahead < level) & (depth > 0)
+        lost = covered & ~reached
+        slack, short = below - reach[lost], ahead[lost] - level
+        trust = np.clip(1 - short / depth[lost], 0, 1)
+        estimate = below + (level - below) * slack / (slack + short) * trust
+        expected[lost] = np.maximum(expected[lost], estimate)
+        floor[reached] = np.maximum(floor[reached], level)
+        ceiling[reached] = ladder[-1]  # on a grid a larger ball can cover a voxel again
+        ceiling[lost] = np.maximum(depth[lost], level)
+        below, covered, reach = level, reached, ahead
+    expected[covered] = ladder[-1]
+    np.testing.assert_allclose(radius.ravel(), expected, rtol=1e-12)
+    # Each thickness lies between the largest radius that covers the voxel and the next one.
+    assert (radius.ravel() >= floor).all() and (radius.ravel() <= ceiling).all()
+    assert (radius.ravel() > floor)[depth > 0].any()
     assert (radius >= distance).all() and radius.max() == distance.max()
     assert (radius[inside] > distance[inside]).any() and not radius[~inside].any()
+
+
+def test_local_thickness_grows_steadily_where_the_instance_widens():
+    from scipy.ndimage import distance_transform_edt
+
+    y, x = np.mgrid[:81, :200]
+    inside = np.repeat((np.abs(y - 40) < 4 + 0.15 * x)[None], 3, 0)  # a wedge
+    inside[:, :, [0, -1]] = False
+    distance = distance_transform_edt(inside, sampling=FINE)
+    fine = _local_thickness(distance, FINE, levels=400)
+    coarse = _local_thickness(distance, FINE, levels=24)
+    # The ladder alone rounds each thickness down to a tested radius and steps between them.
+    ladder = np.geomspace(distance[inside].min(), distance.max(), 24)
+    stepped = np.maximum(distance, ladder[np.searchsorted(ladder, fine, side="right") - 1])
+    error, baseline = np.abs(coarse - fine)[inside], np.abs(stepped - fine)[inside]
+    assert error.mean() < 0.75 * baseline.mean()
+    along = slice(20, 180)
+    jumps = np.abs(np.diff(coarse[1, 40, along])), np.abs(np.diff(stepped[1, 40, along]))
+    assert jumps[0].max() < jumps[1].max() / 4
 
 
 @pytest.mark.parametrize("zero_is_background", [False, True])

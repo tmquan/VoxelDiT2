@@ -78,8 +78,8 @@ treated as zeros.
 
 **Soft distance to boundary** uses Euclidean distance in nanometres, divided
 by the local thickness: the radius of the largest ball inside the instance
-that covers the voxel. The thickness is tested on 24 radii per crop, before
-trimming the halo. The score is one along the center line of every instance,
+that covers the voxel. The thickness is tested on 96 radii per crop and
+interpolated between them, before trimming the halo. The score is one along the center line of every instance,
 thin branches included, and zero wherever the foreground target is zero.
 Voxels whose nearest interface is unknown are excluded from medial
 supervision. Neither head treats the crop faces as membranes.
