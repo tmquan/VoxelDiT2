@@ -1,6 +1,7 @@
 """Integration contracts that must hold with Lightning's CLI and programmatic API."""
 
 from pathlib import Path
+from shutil import copyfile
 from types import SimpleNamespace
 
 import pytest
@@ -9,10 +10,10 @@ import torch
 from pytorch_lightning.loggers import CSVLogger
 from torch.utils.data import default_convert
 
-from voxeldit2.iso4nm.datasets import CPTDataModule, CropBatch, Crops
+from voxeldit2.iso4nm.datasets import CropBatch, Crops, JointDataModule
 from voxeldit2.iso4nm.datasets.lazy import ByteBatch, Candidates
 from voxeldit2.iso4nm.metrics import MONITOR
-from voxeldit2.iso4nm.modules import VoxelDiT2CPTModule, cpt
+from voxeldit2.iso4nm.modules import VoxelDiT2Module
 from voxeldit2.train import main
 
 
@@ -26,28 +27,29 @@ from voxeldit2.train import main
         ),
     ],
 )
-def test_bare_trainer_initializes_once_and_reuses_loader_without_repeating_crops(
+def test_bare_trainer_reuses_loader_without_repeating_crops(
     cfg, tmp_path, monkeypatch, accelerator, workers
 ):
-    seen, loaded, validation_reads = [], [], []
+    loaders, seen, validation_reads = [], [], []
 
     class Observe(pl.Callback):
         def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+            loaders.append(trainer.train_dataloader)
             assert trainer.train_dataloader.persistent_workers == (workers > 0)
             assert isinstance(batch, CropBatch)
             assert len(batch.section_axes) == len(batch.raw)
             assert all(type(axis) is int for axis in batch.section_axes)
-            assert batch.raw.device == pl_module.device and batch.raw.dtype == torch.float32
+            assert batch.raw.device == batch.targets.device == pl_module.device
+            assert batch.raw.dtype == torch.float32
+            assert batch.targets.shape == (len(batch.raw), 2, *batch.raw.shape[-3:])
             seen.append(batch.raw.cpu().clone())
 
         def on_validation_batch_start(self, trainer, pl_module, batch, batch_idx, dataloader_idx=0):
             for index, crop in batch[2]:
-                assert crop.raw.device == pl_module.device
-                assert torch.equal(crop.raw.cpu(), data.val_set[index].raw)
-
-    def load(model, path):
-        loaded.append(path)
-        return path
+                expected = data.val_set[index]
+                assert crop.raw.device == crop.targets.device == pl_module.device
+                assert torch.equal(crop.raw.cpu(), expected.raw)
+                assert torch.equal(crop.targets.cpu(), expected.targets)
 
     read = Crops.read_candidates
 
@@ -57,11 +59,9 @@ def test_bare_trainer_initializes_once_and_reuses_loader_without_repeating_crops
         return read(crops, index)
 
     monkeypatch.setattr(Crops, "read_candidates", record)
-    monkeypatch.setattr(cpt, "load_pixeldit2", load)
-    cfg["model"]["init"] = "local-ema.ckpt"
     cfg["data"].update(steps_per_epoch=1, workers=workers)
-    data = CPTDataModule(**cfg["data"], crop=16, seed=42)
-    model = VoxelDiT2CPTModule(**cfg["model"])
+    data = JointDataModule(**cfg["data"], crop=16, seed=42)
+    model = VoxelDiT2Module(**cfg["model"])
     trainer = pl.Trainer(
         accelerator=accelerator,
         devices=1,
@@ -74,26 +74,29 @@ def test_bare_trainer_initializes_once_and_reuses_loader_without_repeating_crops
         callbacks=[Observe()],
     )
     trainer.fit(model, datamodule=data)
-    assert loaded == ["local-ema.ckpt"] and trainer.global_step == 2
+    assert trainer.global_step == 2
+    assert loaders[0] is loaders[1]
     if accelerator == "gpu":
         assert validation_reads == list(range(8))  # sanity and both epochs share fixed views
         assert not data._val_cache
     for index, actual in enumerate(seen):
         assert torch.equal(actual, data.train_set[index].raw)
     assert not torch.equal(*seen)
-    assert "train/native_mae" in trainer.callback_metrics
-    assert "train/native_mae" in (Path(trainer.logger.log_dir) / "metrics.csv").read_text()
+    logged = (Path(trainer.logger.log_dir) / "metrics.csv").read_text()
+    for key in ("train/native_mae", "train/foreground_loss", "train/medial_loss", MONITOR):
+        assert key in trainer.callback_metrics and key in logged
 
 
 @pytest.mark.parametrize(
     "workers,reload_every,persistent", [(0, 0, False), (1, 0, True), (1, 1, False)]
 )
-def test_cuda_workers_only_return_native_bytes_and_calibration_runs_after_transfer(
+def test_cuda_workers_return_unpaired_native_bytes_for_calibration_after_transfer(
     cfg, tmp_path, workers, reload_every, persistent
 ):
-    (tmp_path / "EM/train.h5.norm.json").write_text('{"min": 10.5, "max": 239.5}')
+    copyfile(tmp_path / "EM/train.h5", tmp_path / "EM/raw.h5")
+    (tmp_path / "EM/raw.h5.norm.json").write_text('{"min": 10.5, "max": 239.5}')
     cfg["data"]["workers"] = workers
-    data = CPTDataModule(**cfg["data"], crop=16, seed=42)
+    data = JointDataModule(**cfg["data"], crop=16, seed=42)
     data.setup("fit")
     data.trainer = SimpleNamespace(
         world_size=1,
@@ -103,8 +106,8 @@ def test_cuda_workers_only_return_native_bytes_and_calibration_runs_after_transf
     )
     loader = data.train_dataloader()
     assert loader.pin_memory and loader.persistent_workers is persistent
-    candidates = default_convert(loader.dataset[7])
-    assert isinstance(candidates, Candidates)
+    candidates = default_convert(loader.dataset[1])
+    assert isinstance(candidates, Candidates) and candidates.path.name == "raw.h5"
     assert all(x.device.type == "cpu" and x.dtype == torch.uint8 for x in candidates.images)
     # Exercise the same tensor path on CPU-only CI.
     packed = data.train_set.prepare(candidates, "cpu")
@@ -112,7 +115,7 @@ def test_cuda_workers_only_return_native_bytes_and_calibration_runs_after_transf
     expected = (packed.crop.raw.float().sub_(10.5) / 229).clamp(0, 1)
     batch = data.on_after_batch_transfer(packed, 0)
     assert isinstance(batch, CropBatch) and torch.equal(batch.raw, expected)
-    assert torch.equal(batch.raw, data.train_set[7].raw)
+    assert torch.equal(batch.raw, data.train_set[1].raw)
     assert batch.valid is packed.crop.valid and batch.section_axes == packed.crop.section_axes
 
 
@@ -160,7 +163,7 @@ def test_early_stopping_can_monitor_named_train_metrics(cfg, tmp_path, fit, even
     assert sorted(e.step for e in events().Scalars(MONITOR)) == [2, 4, 5]
 
 
-def test_custom_logger_and_additional_checkpoint_do_not_override_cpt_ranking(cfg, tmp_path, fit):
+def test_custom_logger_and_additional_checkpoint_do_not_override_joint_ranking(cfg, tmp_path, fit):
     root = tmp_path / "run"
     cfg["data"]["steps_per_epoch"] = 1
     cfg["trainer"]["logger"] = {

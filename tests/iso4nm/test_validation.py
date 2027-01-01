@@ -1,4 +1,4 @@
-"""Fixed held-out views, Lightning sanity checks and reconstruction scores."""
+"""Fixed held-out views, Lightning sanity checks and joint validation scores."""
 
 from types import SimpleNamespace
 
@@ -8,9 +8,14 @@ import torch
 
 from voxeldit2.inference import load_model
 from voxeldit2.iso4nm.callbacks import tensorboard
-from voxeldit2.iso4nm.datasets import CPTDataModule, CropBatch, Crops
-from voxeldit2.iso4nm.metrics import MONITOR, reconstruction, reconstruction_metrics
-from voxeldit2.iso4nm.modules import cpt
+from voxeldit2.iso4nm.datasets import Crops, JointDataModule
+from voxeldit2.iso4nm.metrics import (
+    MONITOR,
+    RECONSTRUCTION_MAE,
+    reconstruction,
+    reconstruction_metrics,
+)
+from voxeldit2.iso4nm.modules import joint
 from voxeldit2.iso4nm.transforms import (
     FINE,
     clean_lift,
@@ -23,7 +28,7 @@ from voxeldit2.train import main
 
 @pytest.mark.parametrize("world", [3, 10])
 def test_disjoint_resumed_training_and_uneven_validation_shards(cfg, world):
-    data = CPTDataModule(**cfg["data"], crop=16, seed=42)
+    data = JointDataModule(**cfg["data"], crop=16, seed=42)
     data.setup("fit")
     batches, views, sanity = [], [], []
     for rank in range(world):
@@ -68,37 +73,47 @@ def test_sanity_checks_two_groups_before_training_and_resume(cfg, tmp_path, visi
         assert len(visits[3:]) == 24
     log = events()
     assert sorted(e.step for e in log.Scalars("val/EM/model/mae")) == [1, 2]
-    means = log.Scalars(MONITOR)
-    assert sorted(e.step for e in means) == [1, 2]
-    for i, event in enumerate(means):
-        scores = [
-            log.Scalars(f"val/{name}/corrected/mae")[i].value for name in cfg["data"]["datasets"]
-        ]
-        assert event.value == pytest.approx(np.mean(scores))
+    # All groups contribute reconstruction scores, but only EM has paired labels.
+    for metric, keys in (
+        (RECONSTRUCTION_MAE, [f"val/{name}/corrected/mae" for name in cfg["data"]["datasets"]]),
+        (MONITOR, ["val/EM/foreground_loss", "val/EM/medial_loss"]),
+    ):
+        means = log.Scalars(metric)
+        assert sorted(e.step for e in means) == [1, 2]
+        for i, event in enumerate(means):
+            assert event.value == pytest.approx(np.mean([log.Scalars(k)[i].value for k in keys]))
 
 
-def test_failed_sanity_check_stops_before_training_or_writes(fit, tmp_path, monkeypatch):
-    def invalid_prediction(model, state, t, spacing):
-        return torch.full_like(state, float("nan"))
+@pytest.mark.parametrize("fault", ["image", "segmentation"])
+def test_failed_sanity_check_stops_before_training_or_writes(fit, tmp_path, monkeypatch, fault):
+    def invalid_prediction(model, state, t, spacing, *, return_segmentation=False):
+        image = torch.full_like(state, torch.nan) if fault == "image" else state
+        if return_segmentation:
+            assert t == 1
+            fields = torch.cat((state, state), dim=1)
+            if fault == "segmentation":
+                fields[:, 1] = torch.nan
+            return image, fields
+        return image
 
     monkeypatch.setattr("voxeldit2.iso4nm.inference.predict.predict_clean", invalid_prediction)
     monkeypatch.setattr(
-        cpt, "flow_loss", lambda *args, **kwargs: pytest.fail("Training started before validation")
+        joint, "flow_loss", lambda *args, **kwargs: pytest.fail("Training ran before validation")
     )
     with pytest.raises(FloatingPointError, match="Non-finite validation metrics"):
         fit()
     assert not any((tmp_path / "run").iterdir())
 
 
-def test_validate_and_inference_do_not_require_initializer_or_write(cfg, tmp_path, fit):
+def test_validate_and_inference_load_joint_checkpoints_without_writes(cfg, tmp_path, fit):
     job = fit()
     run = tmp_path / "run"
     before = {p.name: p.read_bytes() for p in run.iterdir()}
-    cfg["model"]["init"] = "unavailable.ckpt"
     validation = main({"validate": {**cfg, "ckpt_path": str(run / "best.ckpt")}})
-    torch.testing.assert_close(
-        validation.trainer.callback_metrics[MONITOR], job.trainer.callback_metrics[MONITOR]
-    )
+    for key in (MONITOR, RECONSTRUCTION_MAE):
+        torch.testing.assert_close(
+            validation.trainer.callback_metrics[key], job.trainer.callback_metrics[key]
+        )
     (tmp_path / "EM").rename(tmp_path / "hidden")
     for filename in ("last.ckpt", "best.ckpt"):
         model, crop = load_model(run / filename)
@@ -113,9 +128,10 @@ def test_validation_runs_full_trajectory_for_both_inputs_and_logs_final_volume(
 ):
     times, panels, corrected = [], [], []
 
-    def probe(model, state, t, spacing):
-        times.append(t)
-        return torch.full_like(state, t)
+    def probe(model, state, t, spacing, *, return_segmentation=False):
+        times.append((t, return_segmentation))
+        image = torch.full_like(state, t)
+        return (image, torch.cat((image, -image), dim=1)) if return_segmentation else image
 
     def project(pred, samples, pitch, *, valid):
         assert pred.eq(1 / steps).all()
@@ -133,7 +149,9 @@ def test_validation_runs_full_trajectory_for_both_inputs_and_logs_final_volume(
     cfg["model"]["val_diffusion_steps"] = steps
     fit()
     # One sanity and eight fixed views with degraded, native and rotated native inputs.
-    assert times == [i / steps for i in range(steps, 0, -1)] * 27
+    trajectory = [(i / steps, False) for i in range(steps, 0, -1)]
+    native = [(1, True), *trajectory[1:]]
+    assert times == (trajectory + native + trajectory) * 9
     assert len(corrected) == 18 and len(panels) == 1
     label, detail, output = panels[0][1]
     assert label == "Denoised output" and f"{steps} Euler steps" in detail
@@ -151,9 +169,14 @@ def test_validation_cannot_correct_with_hidden_detail_or_interpolated_means(
     errors = []
 
     def paired_crops(self, index):
+        crop = original(self, index)
         if self.training:
-            return original(self, index)
-        return CropBatch("EM", base + (index % 2) * detail, FINE, (4, 4, 8), None, (0,))
+            return crop
+        return crop._replace(raw=base + (index % 2) * detail, observed=(4, 4, 8))
+
+    def constant(model, x, pitch, steps, *, return_segmentation=False):
+        image = torch.full_like(x, 0.25)
+        return (image, torch.cat((image, image), dim=1)) if return_segmentation else image
 
     def compare(candidates, raw, spacing, valid):
         assert not torch.equal(candidates["trilinear"], base)
@@ -163,9 +186,7 @@ def test_validation_cannot_correct_with_hidden_detail_or_interpolated_means(
         return result
 
     monkeypatch.setattr(Crops, "__getitem__", paired_crops)
-    monkeypatch.setattr(
-        reconstruction, "reconstruct", lambda model, x, pitch, steps: torch.full_like(x, 0.25)
-    )
+    monkeypatch.setattr(reconstruction, "reconstruct", constant)
     monkeypatch.setattr(reconstruction, "reconstruction_metrics", compare)
     cfg["trainer"]["num_sanity_val_steps"] = 0
     fit()
@@ -173,7 +194,7 @@ def test_validation_cannot_correct_with_hidden_detail_or_interpolated_means(
     log = events()
     assert log.Scalars("val/EM/native_input/corrected_mae")[0].value == 0
     assert log.Scalars("val/EM/native_input/rotation_mae")[0].value == 0
-    assert log.Scalars(MONITOR)[0].value == 0.0625
+    assert log.Scalars(RECONSTRUCTION_MAE)[0].value == 0.0625
 
 
 def test_bf16_keeps_fractional_projection_and_scores_in_float32():

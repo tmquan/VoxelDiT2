@@ -21,7 +21,7 @@ class AtomicCheckpointIO(TorchCheckpointIO):
 
     def save_checkpoint(self, checkpoint, path, storage_options=None):
         if storage_options is not None:
-            raise TypeError("CPT supports local checkpoints only")
+            raise TypeError("Only local checkpoints are supported")
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
@@ -33,20 +33,23 @@ class AtomicCheckpointIO(TorchCheckpointIO):
                 Path(temp.name).unlink(missing_ok=True)
 
     def load_checkpoint(self, path, map_location=None, weights_only=None):
+        if Path(path).suffix != ".ckpt":
+            raise ValueError("Expected a native joint .ckpt file")
         state = torch.load(path, map_location=map_location or "cpu", mmap=True, weights_only=True)
-        if "pytorch-lightning_version" not in state or "schedule_steps" not in state:
-            raise ValueError("Expected a native Lightning CPT checkpoint")
+        required = {"pytorch-lightning_version", "schedule_steps", "hyper_parameters", "state_dict"}
+        if not isinstance(state, dict) or not required.issubset(state):
+            raise ValueError("Expected a native joint Lightning checkpoint")
         return state
 
 
 class BestCheckpoint(ModelCheckpoint):
     """Rank only complete validation passes and preserve a newer on-disk best."""
 
-    def __init__(self, root, monitor=MONITOR):
+    def __init__(self, root):
         super().__init__(
             dirpath=root,
             filename="best",
-            monitor=monitor,
+            monitor=MONITOR,
             mode="min",
             save_top_k=1,
             save_weights_only=True,
@@ -58,13 +61,13 @@ class BestCheckpoint(ModelCheckpoint):
         best = Path(self.dirpath) / "best.ckpt"
         if not trainer.ckpt_path or not best.exists():
             return
-        saved = torch.load(best, weights_only=True, mmap=True, map_location="cpu")
+        saved = trainer.strategy.checkpoint_io.load_checkpoint(best)
         state = saved.get("best_checkpoint", {})
         score = state.get("best_model_score")
         data = trainer.datamodule
         if (
             saved.get(type(data).__qualname__) != data.state_dict()
-            or pl_module.saved_hparams(saved.get("hyper_parameters")) != dict(pl_module.hparams)
+            or saved["hyper_parameters"] != dict(pl_module.hparams)
             or state.get("monitor") != self.monitor
             or state.get("dirpath") != self.dirpath
             or score is None
@@ -128,7 +131,7 @@ class RunConfig(SaveConfigCallback):
                 root.mkdir(parents=True, exist_ok=True)
                 self.fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if any(root.glob("*.pt")) or (not self.config.ckpt_path and any(root.iterdir())):
+                if not self.config.ckpt_path and any(root.iterdir()):
                     raise FileExistsError(
                         f"Nonempty run directory {root}; use a new --trainer.default_root_dir "
                         "or explicitly resume its last.ckpt"

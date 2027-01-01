@@ -5,22 +5,39 @@ from pathlib import Path
 
 import torch
 
+from .iso4nm import DEFAULT_ROOT
+from .iso4nm.callbacks.checkpoint import AtomicCheckpointIO
 from .iso4nm.inference import predict_volume
-from .iso4nm.models import VoxelDiT2, validate_crop
-from .iso4nm.modules import VoxelDiT2CPTModule
+from .iso4nm.modules import VoxelDiT2Module
 
 
 def load_model(path):
-    """Native checkpoints are self-contained. Legacy .pt files are read-only inputs."""
-    if path.suffix == ".pt":
-        state = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
-        cfg = state["config"]
-        validate_crop(cfg["crop"], cfg["model"]["patch"], cfg["model"]["ar"])
-        model = VoxelDiT2(**cfg["model"])
-        model.load_state_dict(state["model"])
-        return model, cfg["crop"]
-    module = VoxelDiT2CPTModule.load_from_checkpoint(path, map_location="cpu", weights_only=True)
+    """Load the complete joint model regardless of which fields will be exported."""
+    state = AtomicCheckpointIO().load_checkpoint(Path(path).expanduser())
+    # Bind the mapped weights directly without allocating a second model or reading AdamW slots.
+    with torch.device("meta"):
+        try:
+            module = VoxelDiT2Module(**state["hyper_parameters"])
+        except TypeError as exc:
+            raise ValueError("Expected the current joint checkpoint hyperparameters") from exc
+    module.on_load_checkpoint(state)
+    module.load_state_dict(state["state_dict"], strict=True, assign=True)
     return module.model, module.hparams.crop
+
+
+def add_prediction_arguments(parser):
+    parser.add_argument(
+        "--origins",
+        type=int,
+        choices=(1, 4),
+        default=1,
+        help="Validation/export: average aligned patch origins before measurement correction.",
+    )
+    parser.add_argument(
+        "--smooth-correction",
+        action="store_true",
+        help="Validation/export: interpolate residuals three times before the final correction.",
+    )
 
 
 def main():
@@ -30,12 +47,12 @@ def main():
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        help="Defaults to best.ckpt then last.ckpt in the CPT or SFT run directory.",
+        help=f"Defaults to best.ckpt then last.ckpt in {DEFAULT_ROOT}.",
     )
     parser.add_argument(
         "--segmentation",
         action="store_true",
-        help="Export 4 nm foreground and medial scores alongside main. Requires an SFT checkpoint.",
+        help="Export 4 nm foreground and medial scores alongside main.",
     )
     parser.add_argument(
         "--spacing",
@@ -45,9 +62,9 @@ def main():
         help="Native pitch in nm; required for files without spacing attributes",
     )
     parser.add_argument("--steps", type=int, default=1)
+    add_prediction_arguments(parser)
     args = parser.parse_args()
-    run = "sft_lightning" if args.segmentation else "cpt_lightning"
-    best = Path("outputs") / run / "best.ckpt"
+    best = Path(DEFAULT_ROOT) / "best.ckpt"
     checkpoint = args.checkpoint or (best if best.is_file() else best.with_name("last.ckpt"))
     model, crop = load_model(checkpoint)
     model.to("cuda" if torch.cuda.is_available() else "cpu")
@@ -59,6 +76,8 @@ def main():
         args.spacing,
         args.steps,
         segmentation=args.segmentation,
+        origins=args.origins,
+        smooth_correction=args.smooth_correction,
     )
 
 

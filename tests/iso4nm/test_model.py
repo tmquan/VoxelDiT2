@@ -1,12 +1,11 @@
-"""Voxel order, conditioning, EMA import and training-path invariants."""
+"""Voxel order, conditioning and joint training-path invariants."""
 
 import pytest
 import torch
 
 from voxeldit2 import VoxelDiT2
 from voxeldit2.iso4nm.inference import reconstruct
-from voxeldit2.iso4nm.losses import flow_loss
-from voxeldit2.iso4nm.models import load_pixeldit2
+from voxeldit2.iso4nm.losses import SegmentationStats, flow_loss
 from voxeldit2.iso4nm.models.layers import rotary_grid, rotate
 from voxeldit2.iso4nm.transforms import FINE, measured, observation
 
@@ -61,34 +60,28 @@ def test_training_path_reproduces_the_native_straight_line():
     assert mae < 1e-6
 
 
-def test_local_ema_import(tmp_path):
-    model = VoxelDiT2(2, 80, 1, 1)
-    path = tmp_path / "local.ckpt"
-    with pytest.raises(FileNotFoundError, match="--model.init=null"):
-        load_pixeldit2(model, path)
-    kernel = torch.randn(80, 12)
-    src = {
-        "s_embedder.proj.weight": kernel,
-        "s_embedder.proj.bias": model.embed.bias,
-        "in_context_posemb": model.context,
-        "y_embedder.embedding_table.weight": torch.randn(2, 80),
-        "final_layer.norm.weight": model.norm.weight,
-        "final_layer.adaLN_modulation.1.weight": model.mod.weight,
-        "final_layer.adaLN_modulation.1.bias": model.mod.bias,
-        "final_layer.linear.weight": torch.randn(12, 80),
-        "final_layer.linear.bias": torch.randn(12),
-    }
-    for k, v in model.state_dict().items():
-        if k.startswith(("patch_blocks.", "time.")):
-            src[k.replace("time.", "t_embedder.mlp.")] = v
-    torch.save({"state_dict": {f"ema_denoiser.{k}": v for k, v in src.items()}}, path)
-    load_pixeldit2(model, path)
-    plane = torch.rand(4)
-    torch.testing.assert_close(model.embed.weight @ plane.repeat(2), kernel @ plane.repeat(3))
-    for part in ("weight", "bias"):
-        rgb = src[f"final_layer.linear.{part}"]
-        grey = torch.stack([pixel.mean(0) for pixel in rgb.split(3)])
-        torch.testing.assert_close(getattr(model.out, part), torch.cat((grey, grey)) * 0.01)
+def test_only_fine_tokens_feed_both_heads_in_foreground_medial_order(tiny_grids):
+    model = VoxelDiT2(4, 16, 1, 2, patch_halo=1)
+    x = torch.rand(1, 1, 16, 16, 16)
+    calls = []
+
+    def observe(name, value):
+        def hook(layer, args, output):
+            calls.append((name, args[0]))
+            assert output.shape == (1, 4**3, 6**3)
+            return torch.full_like(output, value)
+
+        return hook
+
+    model.segmentation_heads["foreground"].register_forward_hook(observe("foreground", 2))
+    model.segmentation_heads["medial"].register_forward_hook(observe("medial", -3))
+    plain = model(x, 1, FINE)
+    assert not calls
+    image, logits = model(x, 1, FINE, return_segmentation=True)
+    assert torch.equal(image, plain)
+    assert [name for name, _ in calls] == ["foreground", "medial"]
+    assert calls[0][1] is calls[1][1]
+    assert logits[:, 0].eq(2).all() and logits[:, 1].eq(-3).all()
 
 
 @torch.no_grad()
@@ -114,7 +107,7 @@ def test_conditioning_keeps_samples_separate(tiny_grids):
 
 @torch.no_grad()
 def test_patch_tokens_and_voxels_both_follow_zyx_order(tiny_grids):
-    model = VoxelDiT2(4, 8, 1, 1).eval()
+    model = VoxelDiT2(4, 8, 1, 1, ar=False, patch_halo=0).eval()
     axis = torch.arange(8)
     z, y, x = torch.meshgrid(axis, axis, axis, indexing="ij")
     patch = (z // 4) * 4 + (y // 4) * 2 + x // 4
@@ -147,6 +140,7 @@ def test_shared_transformer_fits_a_small_isotropic_pair(ar, side, expected, tiny
     for _ in range(12):
         optimizer.zero_grad()
         loss, *_ = flow_loss(model, raw, FINE, (8, 8, 8), side, 4, 21)
+        loss = loss + SegmentationStats.unpaired(model.segmentation_heads).losses.sum()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1, error_if_nonfinite=True)
         optimizer.step()

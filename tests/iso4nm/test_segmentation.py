@@ -10,7 +10,7 @@ from voxeldit2 import VoxelDiT2
 from voxeldit2.iso4nm.losses import SegmentationStats, flow_loss, segmentation_loss
 from voxeldit2.iso4nm.losses.segmentation import face_seams
 from voxeldit2.iso4nm.metrics import evaluate_view
-from voxeldit2.iso4nm.modules import VoxelDiT2CPTModule
+from voxeldit2.iso4nm.modules import VoxelDiT2Module
 from voxeldit2.iso4nm.transforms import FINE, native_shape, target_validity
 
 
@@ -135,7 +135,7 @@ def test_validation_reuses_native_first_step_not_synthetic_or_rotated_prediction
 
 
 def test_mixed_rank_gradients_are_not_diluted_by_unlabeled_crops(cfg):
-    module = VoxelDiT2CPTModule(**cfg["model"], segmentation=True)
+    module = VoxelDiT2Module(**cfg["model"])
     losses = torch.tensor([3.0, 1.0], requires_grad=True)
     local = SegmentationStats(
         losses, torch.tensor([1.0, 0.2]), torch.tensor([2.0, 1.0]), torch.zeros(2)
@@ -150,9 +150,9 @@ def test_mixed_rank_gradients_are_not_diluted_by_unlabeled_crops(cfg):
     assert metrics["train/medial_loss"] == other["train/medial_loss"] == 1
     assert metrics["train/foreground_loss"] == 1.5
     mean = (left + right) / 2
-    assert mean.item() == pytest.approx(0.15 + 0.002 * 1.5 + 0.005)
+    assert mean.item() == pytest.approx(0.15 + 1.5 + 1)
     mean.backward()
-    torch.testing.assert_close(losses.grad, torch.tensor([0.001, 0.005]))
+    torch.testing.assert_close(losses.grad, torch.tensor([0.5, 1.0]))
     assert all(
         p.grad is not None and not p.grad.any()
         for p in module.model.segmentation_heads.parameters()
@@ -160,7 +160,7 @@ def test_mixed_rank_gradients_are_not_diluted_by_unlabeled_crops(cfg):
 
 
 def test_joint_gradient_reaches_both_heads_and_shared_tokens(tiny_grids):
-    model = VoxelDiT2(4, 16, 1, 2, segmentation=True)
+    model = VoxelDiT2(4, 16, 1, 2)
     raw = torch.rand(2, 1, 8, 8, 8)
     _, logits = flow_loss(model, raw, FINE, (8, 4, 4), 8, 4, 13, return_segmentation=True)
     stats = segmentation_loss(logits, torch.ones_like(logits), FINE, target_validity(raw, None))
@@ -184,7 +184,7 @@ def test_face_seams_charge_steps_at_patch_faces_but_not_ramps_or_inner_edges():
 
 def test_each_head_weighs_its_own_seam_term_in_the_joint_loss(cfg):
     weights = {"foreground_seam_weight": 0.5, "medial_seam_weight": 0.25}
-    module = VoxelDiT2CPTModule(**cfg["model"], segmentation=True, **weights)
+    module = VoxelDiT2Module(**cfg["model"], **weights)
     seams = torch.tensor([0.4, 0.2], requires_grad=True)
     local = SegmentationStats(torch.zeros(2), torch.zeros(2), torch.tensor([2.0, 1.0]), seams)
     module.trainer = SimpleNamespace(
@@ -199,43 +199,26 @@ def test_each_head_weighs_its_own_seam_term_in_the_joint_loss(cfg):
     torch.testing.assert_close(seams.grad, torch.tensor([0.5, 0.5]))
 
 
-def test_head_warmup_keeps_segmentation_gradients_out_of_the_backbone(tiny_grids):
-    model = VoxelDiT2(4, 16, 1, 2, segmentation=True)
-    model.detach_heads = True
-    raw = torch.rand(2, 1, 8, 8, 8)
-    _, logits = flow_loss(model, raw, FINE, (8, 4, 4), 8, 4, 13, return_segmentation=True)
-    stats = segmentation_loss(
-        logits, torch.ones_like(logits), FINE, target_validity(raw, None), patch=4
-    )
-    (stats.losses.sum() + stats.seams.sum()).backward()
-    assert model.embed.weight.grad is None
-    for head in model.segmentation_heads.values():
-        assert torch.isfinite(head.weight.grad).all() and head.weight.grad.abs().sum() > 0
+@pytest.mark.parametrize("missing", [2, 3, 4, 5])
+def test_seam_needs_all_four_samples_per_head(missing):
+    logits = torch.zeros(1, 2, 8, 8, 8)
+    logits[..., 4:] = 2
+    logits.requires_grad_()
+    targets = torch.ones_like(logits)
+    targets[:, 0, ..., missing] = -1
+    valid = torch.ones_like(targets[:, :1], dtype=torch.bool)
+    stats = segmentation_loss(logits, targets, FINE, valid, patch=4)
+    assert stats.seams[0] == 0 and stats.seams[1] > 0
+    stats.seams.sum().backward()
+    assert not logits.grad[:, 0].any() and logits.grad[:, 1].abs().sum() > 0
+    valid[..., missing] = False
+    assert not segmentation_loss(logits, targets, FINE, valid, patch=4).seams.any()
 
 
-def test_joint_checkpoints_saved_before_the_seam_and_warmup_options_still_resume(cfg):
-    module = VoxelDiT2CPTModule(**cfg["model"], segmentation=True)
-    new = ("foreground_seam_weight", "medial_seam_weight", "segmentation_warmup")
-    old = {key: value for key, value in module.hparams.items() if key not in new}
-    assert module.saved_hparams(old) == dict(module.hparams)
-    plain = VoxelDiT2CPTModule(**cfg["model"])
-    assert not set(new) & set(plain.hparams) and not set(new) & set(plain.saved_hparams({}))
-    with pytest.raises(ValueError, match="warmup"):
-        VoxelDiT2CPTModule(**cfg["model"], segmentation=True, segmentation_warmup=-1)
-
-
-def test_checkpoints_saved_under_the_earlier_seam_names_still_resume(cfg):
-    weights = {"foreground_seam_weight": 0.05, "medial_seam_weight": 0.05}
-    module = VoxelDiT2CPTModule(**cfg["model"], segmentation=True, **weights)
-    old = dict(module.hparams)
-    old["seam_weight"] = old.pop("reconstruction_seam_weight")
-    old["segmentation_seam_weight"] = old.pop("foreground_seam_weight")
-    del old["medial_seam_weight"]
-    assert module.saved_hparams(old) == dict(module.hparams)
-    # One shared weight cannot stand for two different ones.
-    split = VoxelDiT2CPTModule(**cfg["model"], segmentation=True, medial_seam_weight=0.2)
-    assert module.saved_hparams(old) != dict(split.hparams)
-    plain = VoxelDiT2CPTModule(**cfg["model"])
-    saved = dict(plain.hparams)
-    saved["seam_weight"] = saved.pop("reconstruction_seam_weight")
-    assert plain.saved_hparams(saved) == dict(plain.hparams)
+def test_seam_mean_counts_only_supported_faces():
+    fields = torch.zeros(1, 1, 8, 8, 8)
+    fields[..., 4:] = 1
+    keep = torch.zeros_like(fields, dtype=torch.bool)
+    assert face_seams(fields, 4, keep).item() == 0
+    keep[0, 0, 0, 0, 2:6] = True
+    assert face_seams(fields, 4, keep).item() == 1

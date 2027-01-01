@@ -24,7 +24,9 @@ from ..transforms import (
     grid_shape,
     match_measurements,
     resample,
+    smooth_residuals,
 )
+from ..transforms.shifts import overlap_slices, shifted_crop
 
 
 @torch.no_grad()
@@ -44,6 +46,53 @@ def reconstruct(model, x1, spacing, steps=1, *, return_segmentation=False):
         state = torch.lerp(state, clean, 1 / i)
 
 
+def _origins(patch):
+    if patch < 2:
+        raise ValueError("Four origins require a patch stride of at least two")
+    # Use the same fractions of a patch on reduced test grids.
+    phases = ((0, 0, 0), (8, 8, 8), (3, 5, 11), (11, 13, 3))
+    return tuple(tuple(min(patch - 1, round(v * patch / 16)) for v in shift) for shift in phases)
+
+
+@torch.no_grad()
+def four_origins(model, x1, spacing, steps=1, *, side=None, return_segmentation=False):
+    """Average aligned trajectories. Unlike reconstruct(), the optional fields are probabilities."""
+    # Export supplies real high-side context. Fixed validation crops have only their own voxels.
+    side = x1.size(-1) if side is None else side
+    shape = (side,) * 3
+    context = x1.shape[-3:] != shape
+    shifts = _origins(model.patch)
+    if context and any(
+        n < side + max(offsets)
+        for n, offsets in zip(x1.shape[-3:], zip(*shifts, strict=True), strict=True)
+    ):
+        raise ValueError("Insufficient context for shifted windows")
+    image = x1.new_zeros((len(x1), 1, *shape), dtype=torch.float32)
+    coverage = image.new_zeros(shape)
+    if return_segmentation:
+        scores = image.new_zeros((len(x1), 2, *shape))
+        finite = torch.ones((), device=x1.device, dtype=torch.bool)
+    for shift in shifts:
+        if context:
+            tile = x1[(..., *(slice(d, d + side) for d in shift))]
+        else:
+            tile = shifted_crop(x1, shift) if any(shift) else x1
+        pred = reconstruct(model, tile, spacing, steps, return_segmentation=return_segmentation)
+        dst, src = overlap_slices(shift)
+        if return_segmentation:
+            pred, logits = pred
+            finite &= torch.isfinite(logits).all()
+            scores[dst] += logits[src].float().sigmoid()
+            del logits
+        image[dst] += pred[src].float()
+        coverage[dst] += 1
+        del pred
+    image.div_(coverage)  # the identity pass covers every voxel
+    if return_segmentation:
+        return image, scores.div_(coverage).masked_fill_(~finite, torch.nan)
+    return image
+
+
 def tile_layout(side, patch, ar):
     validate_crop(side, patch, ar)
     # Advance by whole patches on every scale, keeping about 25% overlap.
@@ -56,7 +105,7 @@ def tile_layout(side, patch, ar):
     return stride, (side - stride) // 2
 
 
-def _tile_axis(size, cells, pitch, fine, side, stride, halo):
+def _tile_axis(size, cells, pitch, fine, side, stride, halo, extra):
     def native(i):
         return grid_position(i * fine, pitch)
 
@@ -70,20 +119,26 @@ def _tile_axis(size, cells, pitch, fine, side, stride, halo):
         cuts.append(min(shared, key=lambda i: abs(i - boundary), default=boundary))
     cuts.append(size)
 
-    for i, (lo, hi) in enumerate(pairwise(cuts)):
-        start = i * stride - halo
-        # Read neighbours for interpolation, but project only onto cells in this core.
-        first = max(0, math.floor(native(start)) - 1)
-        stop = min(cells, math.ceil(native(start + side)) + 1)
+    def region(lo, hi, start, first):
         position = native(lo)
         left = math.floor(position)
         right = min(cells, math.ceil(native(hi)))
-        yield (
-            slice(first, stop),
-            start * fine - first * pitch,
+        return (
             slice(lo - start, hi - start),
             slice(left - first, right - first),
             0 if left == position else left * pitch - lo * fine,
+        )
+
+    for i, (lo, hi) in enumerate(pairwise(cuts)):
+        start = i * stride - halo
+        # Shifts change the read extent, never the cuts or the physical grid of the write.
+        first = max(0, math.floor(native(start)) - 1)
+        stop = min(cells, math.ceil(native(start + side + extra)) + 1)
+        yield (
+            slice(first, stop),
+            start * fine - first * pitch,
+            region(lo, hi, start, first),
+            region(max(0, start), min(size, start + side), start, first),
             slice(lo, hi),
         )
 
@@ -121,8 +176,20 @@ def _registration(raw, result, spacing):
         offset = tuple(map(int, box.groups()))
     orientation = str(attribute("orientation"))
     reverse = re.match(r"^([xyz](?:,\s*[xyz])*) reversed\b", orientation)
-    if not orientation or reverse:
+    flipped = None
+    if "voxel_step_zyx_nm" in src:
+        step = np.asarray(src["voxel_step_zyx_nm"])
+        if (
+            step.shape != (3,)
+            or step.dtype.kind not in "iuf"
+            or not np.isfinite(step).all()
+            or not np.array_equal(np.abs(step, dtype=float), spacing)
+        ):
+            raise ValueError("voxel_step_zyx_nm must give three signed steps matching spacing")
+        flipped = step < 0
+    elif not orientation or reverse:
         flipped = np.array([axis in reverse[1] if reverse else False for axis in "zyx"])
+    if flipped is not None:
         dst["voxel_step_zyx_nm"] = np.where(flipped, -1, 1) * FINE
         if offset is not None and "origin_zyx_nm" not in src:
             dst["origin_zyx_nm"] = (np.asarray(offset)[::-1] + flipped * raw.shape) * spacing
@@ -166,11 +233,24 @@ def _output(destination, shape, segmentation):
 
 
 @torch.inference_mode()
-def predict_volume(model, source, destination, side, spacing=None, steps=1, *, segmentation=False):
+def predict_volume(
+    model,
+    source,
+    destination,
+    side,
+    spacing=None,
+    steps=1,
+    *,
+    segmentation=False,
+    origins=1,
+    smooth_correction=False,
+):
     if side < 1 or steps < 1:
         raise ValueError("Tile size and reconstruction steps must be positive")
-    if segmentation and not model.segmentation_heads:
-        raise ValueError("--segmentation requires an SFT checkpoint with both segmentation heads")
+    if origins not in (1, 4):
+        raise ValueError("Expected 1 or 4 origins")
+    shifts = _origins(model.patch) if origins == 4 else ((0, 0, 0),)
+    extra = tuple(map(max, zip(*shifts, strict=True)))
     device = next(model.parameters()).device
     model.eval()
     validate_crop(side, model.patch, model.ar)
@@ -184,6 +264,8 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1, *, s
             result, *maps = datasets
             for ds in datasets:
                 _registration(raw, ds, spacing)
+                ds.attrs["origins"] = origins
+                ds.attrs["origin_offsets_zyx"] = shifts
             for ds in maps:
                 ds.attrs["score_scale"] = 1 / 255
                 ds.attrs["flow_time"] = 1.0
@@ -191,33 +273,58 @@ def predict_volume(model, source, destination, side, spacing=None, steps=1, *, s
             result.attrs["normalization_bounds"] = (lo, hi)
             result.attrs["diffusion_steps"] = steps
             result.attrs["measurement_consistency"] = True
+            result.attrs["smooth_correction"] = smooth_correction
             result.attrs["section_masking"] = True
             axes = [
-                list(_tile_axis(n, m, s, h, side, stride, halo))
-                for n, m, s, h in zip(shape, raw.shape, spacing, FINE, strict=True)
+                list(_tile_axis(n, m, s, h, side, stride, halo, e))
+                for n, m, s, h, e in zip(shape, raw.shape, spacing, FINE, extra, strict=True)
             ]
             for region in tqdm(product(*axes), total=math.prod(map(len, axes)), unit="tile"):
-                src, offset, keep, samples, origin, dst = zip(*region, strict=True)
+                src, offset, write, context, dst = zip(*region, strict=True)
+                keep, samples, origin = zip(*write, strict=True)
                 pixels = torch.as_tensor(raw[src], device=device)
                 valid = section_validity(pixels, lo)
                 data = normalize(pixels, (lo, hi))
-                x1 = resample(fill_sections(data, valid), spacing, FINE, (side,) * 3, offset)
+                extent = tuple(side + e for e in extra)
+                x1 = resample(fill_sections(data, valid), spacing, FINE, extent, offset)
                 tile = rearrange(x1, "z y x -> 1 1 z y x")
                 with torch.autocast(
                     device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
                 ):
-                    prediction = reconstruct(
-                        model, tile, spacing, steps, return_segmentation=segmentation
-                    )
+                    if origins == 4:
+                        prediction = four_origins(
+                            model, tile, spacing, steps, side=side, return_segmentation=segmentation
+                        )
+                    else:
+                        prediction = reconstruct(
+                            model, tile, spacing, steps, return_segmentation=segmentation
+                        )
                 if segmentation:
-                    prediction, logits = prediction
-                    if not torch.isfinite(logits).all():
+                    prediction, fields = prediction
+                    if not torch.isfinite(fields).all():
                         raise FloatingPointError(f"Non-finite segmentation at {dst}")
                     for i, ds in enumerate(maps):
-                        score = logits[0, i][keep].float().sigmoid()
-                        ds[dst] = score.mul_(255).round_().byte().cpu().numpy()
-                    del logits
-                core = rearrange(prediction, "1 1 z y x -> z y x")[keep]
+                        score = fields[0, i][keep].float()
+                        if origins == 1:
+                            score = score.sigmoid()
+                        ds[dst] = (score * 255).round_().byte().cpu().numpy()
+                    del fields, score
+                image = rearrange(prediction, "1 1 z y x -> z y x")
+                if smooth_correction:
+                    # Interpolate residuals with real neighbours across write cuts.
+                    window, cells, start = zip(*context, strict=True)
+                    image = smooth_residuals(
+                        image[window],
+                        data[cells],
+                        spacing,
+                        start,
+                        valid=valid[cells] if valid is not None else None,
+                    )
+                    keep = tuple(
+                        slice(k.start - w.start, k.stop - w.start)
+                        for k, w in zip(keep, window, strict=True)
+                    )
+                core = image[keep]
                 core_mask = valid[samples] if valid is not None else None
                 core = match_measurements(core, data[samples], spacing, origin, valid=core_mask)
                 if not torch.isfinite(core).all():

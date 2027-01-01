@@ -34,7 +34,7 @@ def _prefetch(batches, crops, stream):
             batch = crops.prepare(candidates, stream.device)
             return batch, stream.record_event()
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpt-input") as pool:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="joint-input") as pool:
         pending = deque(pool.submit(prepare) for _ in range(2))
         while (ready := pending.popleft().result()) is not None:
             pending.append(pool.submit(prepare))
@@ -102,24 +102,26 @@ class _CropLoader(DataLoader):
             raise ValueError("Checkpoint crop and optimizer step disagree")
 
 
-class CPTDataModule(pl.LightningDataModule):
+class JointDataModule(pl.LightningDataModule):
     def __init__(
         self,
         data_root: str,
         datasets: dict[str, dict],
         crop: int,
         seed: int,
+        label_pairs: list[dict[str, str]],
         batch_size: int = 2,
-        workers: int = 16,
+        workers: int = 24,
         steps_per_epoch: int = 500,
-        label_pairs: list[dict[str, str]] | None = None,
-        gpu_targets: bool = False,
-        target_cache: str | None = None,
+        gpu_targets: bool = True,
+        target_cache: str | None = "outputs/joint_targets",
     ):
         super().__init__()
         validate_grid(crop)
         if not data_root.strip() or not datasets:
             raise ValueError("data_root and datasets must be nonempty")
+        if not label_pairs:
+            raise ValueError("Joint training and validation require data.label_pairs")
         if batch_size < 1 or workers < 0 or steps_per_epoch < 1 or seed < 0:
             raise ValueError(
                 "Use positive batch_size and steps_per_epoch, nonnegative workers and seed"
@@ -132,7 +134,7 @@ class CPTDataModule(pl.LightningDataModule):
 
     def setup(self, stage):
         cuda = self.trainer is not None and self.trainer.strategy.root_device.type == "cuda"
-        if self.hparams.gpu_targets and self.hparams.label_pairs and cuda:
+        if self.hparams.gpu_targets and cuda:
             if not all(importlib.util.find_spec(name) for name in ("cupy", "cucim")):
                 raise ModuleNotFoundError("gpu_targets needs CuPy and cuCIM; see INSTALLATION.md")
         # Cache fixed views within a per-rank budget, including any native targets.

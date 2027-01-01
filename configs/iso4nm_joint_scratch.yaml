@@ -2,10 +2,10 @@ seed_everything: 42
 save_every: 1000
 
 trainer:
-  default_root_dir: outputs/sft_lightning
+  default_root_dir: outputs/joint_scratch
   accelerator: auto
   devices: 1
-  max_steps: 20000
+  max_steps: 100000
   gradient_clip_val: 1.0
   log_every_n_steps: 10
   num_sanity_val_steps: 2
@@ -14,15 +14,14 @@ trainer:
   reload_dataloaders_every_n_epochs: 0
 
 model:
-  init: outputs/cpt_lightning/best.ckpt  # weights only; SFT resume uses --ckpt_path
-  segmentation: true
   foreground_weight: 1.0
   medial_weight: 1.0
-  foreground_seam_weight: 0.05  # steps of the foreground score at the faces of the 16-voxel patches
-  medial_seam_weight: 0.05  # the same for the soft distance
-  segmentation_warmup: 1000  # steps in which the new heads send no gradient to the backbone
+  foreground_seam_weight: 0.2
+  medial_seam_weight: 0.2
   crop: 480
-  patch: 16
+  patch: 16  # token stride on each scale
+  patch_halo: 2  # read and write 20³, sharing four voxels between adjacent tokens
+  spatial_refinement: true
   width: 1280
   depth: 32
   heads: 16
@@ -31,19 +30,23 @@ model:
   lr: 0.00001
   warmup: 500
   section_dropout: 0.1
-  mse_weight: 1.0  # reconstruction loss: mse_weight × MSE + mae_weight × MAE + reconstruction_seam_weight × seam
+  mse_weight: 1.0
   mae_weight: 1.0
-  reconstruction_seam_weight: 0.05
+  reconstruction_seam_weight: 0.2
   rotation_every: 4
-  rotation_weight: 0.01
+  rotation_weight: 0.1
+  shift_every: 4  # first crop per rank on steps 2, 6, 10, ...; trial weights below
+  reconstruction_shift_weight: 0.1
+  foreground_shift_weight: 0.05
+  medial_shift_weight: 0.05
   val_diffusion_steps: 1
 
 data:
   data_root: data
   batch_size: 2
-  workers: 24  # a labeled MICrONS batch takes about 45 s of worker time
-  gpu_targets: false  # true: targets that are not stored are computed on each rank's GPU with cuCIM
-  target_cache: outputs/sft_targets  # whole-volume targets from scripts/precompute_targets.py
+  workers: 24
+  gpu_targets: true
+  target_cache: outputs/joint_targets
   steps_per_epoch: 500
   # Native spacings in ZYX order (nm). All images train reconstruction.
   datasets:

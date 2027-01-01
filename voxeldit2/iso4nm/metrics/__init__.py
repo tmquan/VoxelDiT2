@@ -1,16 +1,16 @@
 from .reconstruction import (
-    MONITOR,
     VALIDATION_KEYS,
     backprojection,
     evaluate_view,
     reconstruction_metrics,
 )
 
-SFT_MONITOR = "val/mean_segmentation_loss"
+MONITOR = "val/mean_segmentation_loss"
+RECONSTRUCTION_MAE = "val/mean_corrected_mae"
 
 __all__ = [
     "MONITOR",
-    "SFT_MONITOR",
+    "RECONSTRUCTION_MAE",
     "VALIDATION_KEYS",
     "backprojection",
     "evaluate_view",

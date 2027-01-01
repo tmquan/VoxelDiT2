@@ -78,9 +78,12 @@ def test_production_tile_sizes():
         tile_layout(256, 16, True)
 
 
-def test_inference_rejects_unsupported_checkpoint_grid_before_loading_model(tmp_path, monkeypatch):
-    checkpoint = tmp_path / "old.pt"
-    torch.save({"config": {"crop": 256, "model": {"patch": 16, "ar": True}}}, checkpoint)
+def test_inference_rejects_unsupported_checkpoint_grid_before_export(tmp_path, monkeypatch, fit):
+    fit()
+    checkpoint = tmp_path / "run" / "best.ckpt"
+    saved = torch.load(checkpoint, weights_only=True)
+    saved["hyper_parameters"]["crop"] = 256
+    torch.save(saved, checkpoint)
     monkeypatch.setattr(
         "sys.argv", ["inference", "input.h5", "out.h5", "--checkpoint", str(checkpoint)]
     )
@@ -88,36 +91,36 @@ def test_inference_rejects_unsupported_checkpoint_grid_before_loading_model(tmp_
         inference.main()
 
 
-def test_inference_prefers_best_but_accepts_last_and_explicit_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flags", [[], ["--segmentation"]])
+def test_inference_prefers_best_but_accepts_last_and_explicit_checkpoints(
+    tmp_path, monkeypatch, flags
+):
     monkeypatch.chdir(tmp_path)
-    run = tmp_path / "outputs" / "cpt_lightning"
+    run = tmp_path / "outputs" / "joint_scratch"
     run.mkdir(parents=True)
-    args = ["inference", "input.h5", "out.h5"]
+    args = ["inference", "input.h5", "out.h5", *flags]
     monkeypatch.setattr("sys.argv", args)
 
     def record(path):
-        raise FileNotFoundError(path.name)
+        raise FileNotFoundError(path)
 
     monkeypatch.setattr(inference, "load_model", record)
-    with pytest.raises(FileNotFoundError, match="last.ckpt"):
+    with pytest.raises(FileNotFoundError, match="outputs/joint_scratch/last.ckpt"):
         inference.main()
     (run / "best.ckpt").touch()
-    with pytest.raises(FileNotFoundError, match="best.ckpt"):
+    with pytest.raises(FileNotFoundError, match="outputs/joint_scratch/best.ckpt"):
         inference.main()
-    args.extend(["--checkpoint", "chosen.pt"])
-    with pytest.raises(FileNotFoundError, match="chosen.pt"):
+    args.extend(["--checkpoint", "chosen.ckpt"])
+    with pytest.raises(FileNotFoundError, match="chosen.ckpt"):
         inference.main()
 
 
-def test_explicit_legacy_inference_is_read_only(tmp_path, tiny_grids):
-    config = {"patch": 4, "width": 16, "depth": 1, "heads": 2, "ar": True}
+def test_non_native_weights_are_rejected_before_deserialization(tmp_path):
     path = tmp_path / "best.pt"
-    old = VoxelDiT2(**config)
-    torch.save({"config": {"model": config, "crop": 16}, "model": old.state_dict()}, path)
-    before = path.read_bytes()
-    model, crop = inference.load_model(path)
-    assert crop == 16 and path.read_bytes() == before
-    torch.testing.assert_close(model.state_dict(), old.state_dict())
+    path.write_bytes(b"untouched")
+    with pytest.raises(ValueError, match="native joint"):
+        inference.load_model(path)
+    assert path.read_bytes() == b"untouched"
 
 
 def test_decimal_pitch_preserves_exact_boundaries_in_tiles_and_registration(tmp_path, tiny_grids):
@@ -235,7 +238,7 @@ def test_tiled_export_fills_dark_sections_and_does_not_project_them_back(tmp_pat
     with h5py.File(src, "w") as f:
         f["main"] = data
     (tmp_path / "raw.h5.norm.json").write_text('{"min": 74, "max": 174}')
-    model = VoxelDiT2(4, 32, 1, 4)
+    model = VoxelDiT2(4, 32, 1, 4, ar=False)
     with torch.no_grad():
         model.out.bias.fill_(0.2)  # +0.1 normalized intensity before consistency
     predict_volume(model, src, dst, 16, (8, 4, 4))
@@ -251,7 +254,8 @@ def test_tiled_export_fills_dark_sections_and_does_not_project_them_back(tmp_pat
 def test_nonzero_patch_bias_keeps_phase_between_tiles(tmp_path, tiny_grids):
     model = VoxelDiT2(4, 32, 1, 4, ar=True)
     with torch.no_grad():
-        model.out.bias.copy_(torch.tensor([0.0, 0.1, 0.0, -0.1]).repeat(16))
+        pattern = torch.tensor([0.0, 0.1, 0.0, -0.1])
+        model.out.bias.copy_(pattern.repeat(model.window**3 // 4))
     src, dst = tmp_path / "input.h5", tmp_path / "out.h5"
     with h5py.File(src, "w") as f:
         f["main"] = np.full((10, 10, 12), 128, np.uint8)

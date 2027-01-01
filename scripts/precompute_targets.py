@@ -1,9 +1,9 @@
-"""Store the SFT targets of every labeled volume small enough to compute whole.
+"""Store joint targets for eligible labeled volumes.
 
 Training then crops them like the EM instead of running distance transforms per step.
-Larger volumes keep their targets on the fly (``data.gpu_targets``).
+Large volumes and training images with a Z holdout keep their targets on the fly.
 
-    python scripts/precompute_targets.py -c configs/iso4nm_sft.yaml
+    python scripts/precompute_targets.py -c configs/iso4nm_joint_scratch.yaml
 """
 
 import argparse
@@ -28,20 +28,29 @@ from voxeldit2.iso4nm.datasets.targets import (  # noqa: E402
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-c", "--config", required=True)
-    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--device", help="override data.gpu_targets (e.g. cpu or cuda:0)")
     parser.add_argument("--max-voxels", type=float, default=1e9, help="skip larger volumes")
     args = parser.parse_args(argv)
     cfg = yaml.safe_load(Path(args.config).read_text())
     data = dict(cfg["data"], crop=cfg["model"]["crop"], seed=cfg.get("seed_everything", 0))
+    if not data.get("label_pairs"):
+        raise SystemExit("No label pairs configured; set data.label_pairs")
     cache = data.pop("target_cache", None)
     if not cache:
         raise SystemExit("Set data.target_cache in the config first")
+    if args.device is None:
+        args.device = "cuda:0" if data.get("gpu_targets") and torch.cuda.is_available() else "cpu"
+    root = Path(data["data_root"]).expanduser()
     volumes = {}
     for training in (True, False):
-        for entry in Crops(data, training).manifest.values():
-            if "label" in entry:
-                volumes[entry["label"]["path"]] = entry
-    root = Path(data["data_root"]).expanduser()
+        crops = Crops(data, training)
+        for _, spec, files in crops.groups:
+            if training and spec.get("exclude_z"):
+                continue
+            for path in files:
+                entry = crops.manifest[str(path.relative_to(root))]
+                if "label" in entry:
+                    volumes[entry["label"]["path"]] = entry
     for label, entry in sorted(volumes.items()):
         spacing, zero = entry["spacing"], entry["label"]["zero_is_background"]
         voxels = math.prod(entry["shape"])

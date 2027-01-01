@@ -1,4 +1,4 @@
-"""Launch reconstruction CPT or joint SFT from a source checkout with python or torchrun."""
+"""Launch joint training or validation from a source checkout with python or torchrun."""
 
 import sys
 from pathlib import Path

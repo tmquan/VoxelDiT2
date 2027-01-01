@@ -17,7 +17,7 @@ def head_width(width, heads):
 
 def rotary_grid(side, dim, device):
     head_width(dim, 1)
-    # Retain the 2D checkpoint's alternating X/Y pairs; route every third pair to Z.
+    # Alternate X/Y except for every third pair, which encodes Z.
     pos = torch.linspace(0, 16, side, device=device)
     z, y, x = torch.meshgrid(pos, pos, pos, indexing="ij")
     xyz = rearrange([x, y, z], "coord z y x -> (z y x) coord")

@@ -18,7 +18,8 @@ def _count_5x5(mask):
 
 
 def _defects(raw, low):
-    # A fractional floor can round up to the next byte when cast to FP32.
+    # Match normalize()'s FP32 subtraction even just below a byte boundary.
+    low = np.float32(low)
     dark = raw <= math.floor(low)
     if low == 0 and len(raw) > 1:
         # Without a calibrated black level, also catch dim, nonzero section dropouts.
@@ -68,7 +69,7 @@ def severely_damaged(valid):
 def scorable(raw, low, valid, covered):
     """A valid SSIM window also guarantees nonempty MAE and PSNR support."""
     z, y, x = covered
-    keep = raw[:z, :y, :x] > math.floor(low)
+    keep = raw[:z, :y, :x] > math.floor(np.float32(low))
     if valid is not None:
         keep &= valid[:z, :y, :x]
     # Avoid full-volume CPU pooling when the first reflected window is valid.

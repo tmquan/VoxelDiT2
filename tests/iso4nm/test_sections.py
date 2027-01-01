@@ -4,7 +4,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from voxeldit2.iso4nm.callbacks import capture_panel
 from voxeldit2.iso4nm.datasets import Crops, section_validity
 from voxeldit2.iso4nm.datasets.lazy import _orient_crops
 from voxeldit2.iso4nm.datasets.sections import screen_crop, severely_damaged
@@ -19,6 +18,7 @@ from voxeldit2.iso4nm.transforms import (
     native_shape,
     observed_samples,
 )
+from voxeldit2.iso4nm.transforms.preview import capture_panel
 
 
 @pytest.mark.parametrize("as_tensor", [False, True])
@@ -52,7 +52,7 @@ def test_tensor_retry_keeps_the_second_proposal_and_exact_augmentation_rng(cfg, 
     raw[28, 3:10, 3:10] = 0
     with h5py.File(path, "w") as f:
         f["main"] = raw
-    data = Crops({**cfg["data"], "batch_size": 2, "crop": 16, "seed": 42}, True)
+    data = Crops(dict(cfg["data"], label_pairs=None, batch_size=2, crop=16, seed=42), True)
     candidates = data.read_candidates(1)
     assert candidates.images[0][2].eq(0).all()
     expected = data[1]
@@ -359,7 +359,7 @@ def test_panels_distinguish_real_exclusions_from_input_only_gaps():
     assert rows[-1][2][:, :8].eq(0).all() and rows[-2][2].eq(255).all()
 
 
-def test_reconstruction_weights_scale_each_term_and_default_to_the_former_constants():
+def test_reconstruction_weights_scale_each_term_and_match_joint_defaults():
     raw = torch.rand((2, 1, 4, 8, 8), generator=torch.Generator().manual_seed(0))
 
     def model(state, t, pitch):
@@ -371,7 +371,7 @@ def test_reconstruction_weights_scale_each_term_and_default_to_the_former_consta
     unit = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
     mse, mae, seam = (run(mse_weight=a, mae_weight=b, seam_weight=c) for a, b, c in unit)
     assert min(mse, mae, seam) > 0
-    torch.testing.assert_close(run(), mse + 0.1 * mae + 0.05 * seam)
+    torch.testing.assert_close(run(), mse + mae + 0.2 * seam)
     torch.testing.assert_close(
         run(mse_weight=2, mae_weight=3, seam_weight=5), 2 * mse + 3 * mae + 5 * seam
     )

@@ -1,6 +1,7 @@
 """A single voxel-space transformer, conditioned on flow time and physical pitch."""
 
 import math
+from itertools import product
 
 import torch
 import torch.nn.functional as F
@@ -37,20 +38,69 @@ def validate_crop(side, patch, ar):
         raise ValueError(f"crop must be divisible by {multiple}")
 
 
+def _windows(x, stride, halo):
+    """Token i covers [i*stride - halo, (i+1)*stride + halo) on each axis."""
+    extra = -x.size(-1) % stride  # only a partial coarse patch needs high-side completion
+    if halo or extra:
+        x = F.pad(x, (halo, halo + extra) * 3, mode="replicate")
+    width = stride + 2 * halo
+    for axis in (2, 3, 4):
+        x = x.unfold(axis, width, stride)
+    return x.reshape(x.size(0), -1, width**3)
+
+
+def _assemble(patches, grid, width, halo, side):
+    """Fold Z, Y, X separately. At most two windows cover a voxel along each axis."""
+    axes = dict(z=grid, y=grid, x=grid, d=width, h=width, w=width)
+    if not halo:
+        volume = rearrange(patches, "b (z y x) (d h w) -> b 1 (z d) (y h) (x w)", **axes)
+    else:
+        blocks = rearrange(patches.float(), "b (z y x) (d h w) -> b z d y h x w", **axes)
+        overlap = 2 * halo
+        phase = (torch.arange(overlap, device=patches.device, dtype=torch.float32) + 0.5) / overlap
+        ramp = 1 - torch.cos(math.pi * phase)
+        blend = ramp / (ramp + ramp.flip(0))
+        for axis in (1, 2, 3):
+            lines = blocks.movedim((axis, axis + 1), (-2, -1))
+            shared = torch.lerp(lines[..., :-1, -overlap:], lines[..., 1:, :overlap], blend)
+            middle = lines[..., :-1, overlap:-overlap]
+            spans = torch.cat((middle, shared), -1).flatten(-2)
+            # Single-window coverage has unit normalized weight, including at the two ends.
+            left, right = lines[..., 0, halo:overlap], lines[..., -1, overlap:-halo]
+            blocks = torch.cat((left, spans, right), -1).movedim(-1, axis)
+        volume = blocks.unsqueeze(1)
+    return volume[..., :side, :side, :side]
+
+
 class VoxelDiT2(nn.Module):
-    """Predict intensities and, optionally, two independent fine-grid segmentation logits."""
+    """Joint transformer with intensity, foreground and medial readouts."""
 
     def __init__(
-        self, patch, width, depth, heads, ar=False, checkpointing=False, segmentation=False
+        self,
+        patch,
+        width,
+        depth,
+        heads,
+        ar=True,
+        checkpointing=False,
+        *,
+        patch_halo=2,
+        spatial_refinement=True,
     ):
         super().__init__()
         if min(patch, depth) < 1:
             raise ValueError("Patch size and depth must be positive")
+        if type(patch_halo) is not int or not 0 <= 2 * patch_halo <= patch:
+            raise ValueError("patch_halo must be an integer between zero and half the stride")
+        if type(spatial_refinement) is not bool:
+            raise ValueError("spatial_refinement must be boolean")
         self.patch = patch
+        self.patch_halo = patch_halo
+        self.window = patch + 2 * patch_halo
         self.head_dim = head_width(width, heads)
         self.ar = ar
         self.checkpointing = checkpointing
-        self.embed = nn.Linear(patch**3, width)
+        self.embed = nn.Linear(self.window**3, width)
         self.time = nn.Sequential(nn.Linear(256, width), nn.SiLU(), nn.Linear(width, width))
         self.geometry = nn.Linear(4, width, bias=False)
         self.null = nn.Parameter(torch.zeros(1, width))
@@ -58,27 +108,36 @@ class VoxelDiT2(nn.Module):
         self.patch_blocks = nn.ModuleList(Block(width, heads) for _ in range(depth))
         self.norm = nn.RMSNorm(width, eps=1e-6)
         self.mod = nn.Linear(width, 2 * width)
-        self.out = nn.Linear(width, patch**3)
-        self.segmentation_heads = nn.ModuleDict()
-        # While set, the heads learn from the backbone without sending it gradients.
-        self.detach_heads = False
-        if segmentation:
-            self.segmentation_heads["foreground"] = nn.Linear(width, patch**3)
-            self.segmentation_heads["medial"] = nn.Linear(width, patch**3)
+        self.out = nn.Linear(width, self.window**3)
+        self.segmentation_heads = nn.ModuleDict(
+            {name: nn.Linear(width, self.window**3) for name in ("foreground", "medial")}
+        )
+        self.refiner = nn.Parameter(torch.zeros(1, 1, 3, 3, 3)) if spatial_refinement else None
         for layer in (self.geometry, self.mod, self.out):
             nn.init.zeros_(layer.weight)
             if layer.bias is not None:
                 nn.init.zeros_(layer.bias)
 
+    def fine_readout(self, patches, grid, side):
+        field = _assemble(patches, grid, self.window, self.patch_halo, side)
+        if self.refiner is None:
+            return field
+        # Share the kernel across heads without mixing their fields.
+        kernel = self.refiner
+        padded = F.pad(field.float(), (1,) * 6, mode="replicate")
+        if torch.compiler.is_compiling():
+            # Inductor fuses the 27 taps and their gradients for this single-channel stencil.
+            return field + sum(
+                kernel[0, 0, i, j, k] * padded[..., i : i + side, j : j + side, k : k + side]
+                for i, j, k in product(range(3), repeat=3)
+            )
+        with torch.autocast("cuda", enabled=False):
+            return field + F.conv3d(padded, kernel)
+
     def _refine(self, x, time, spacing, factor, *, return_segmentation=False):
         patch, side = self.patch, x.size(-1)
-        pad = -side % patch
-        # Complete partial coarse patches at the high edges without shifting the grid origin.
-        aligned = F.pad(x, (0, pad) * 3, mode="replicate") if pad else x
-        grid = aligned.size(-1) // patch
-        axes = dict(z=grid, y=grid, x=grid, pz=patch, py=patch, px=patch)
-        voxels = rearrange(aligned, "b 1 (z pz) (y py) (x px) -> b (z y x) (pz py px)", **axes)
-        tokens = self.embed(2 * voxels - 1)
+        grid = (side + patch - 1) // patch
+        tokens = self.embed(_windows(2 * x - 1, patch, self.patch_halo))
         pitch = torch.cat([spacing / 4, spacing.new_full((len(spacing), 1), factor)], dim=1)
         context = self.null + self.geometry(pitch.log2())
         condition = rearrange(F.silu(time + context), "batch dim -> batch 1 dim")
@@ -96,24 +155,20 @@ class VoxelDiT2(nn.Module):
         patch_tokens = tokens[:, self.context.size(1) :]
         features = self.norm(patch_tokens) * (1 + scale) + shift
 
-        def readout(head, source):
-            volume = rearrange(
-                head(source), "b (z y x) (pz py px) -> b 1 (z pz) (y py) (x px)", **axes
-            )
-            return volume[..., :side, :side, :side]
+        def readout(head):
+            patches = head(features)
+            if factor != 1:
+                return _assemble(patches, grid, self.window, self.patch_halo, side)
+            return self.fine_readout(patches, grid, side)
 
-        reconstruction = x + 0.5 * readout(self.out, features).float()
+        reconstruction = x + 0.5 * readout(self.out).float()
         if return_segmentation:
-            source = features.detach() if self.detach_heads else features
-            heads = self.segmentation_heads.values()
-            logits = torch.cat([readout(head, source) for head in heads], dim=1)
+            logits = torch.cat([readout(head) for head in self.segmentation_heads.values()], dim=1)
             return reconstruction, logits
         return reconstruction
 
     def forward(self, x, t, spacing, *, return_segmentation=False):
         """By default return only reconstruction; joint output adds [B, 2, Z, Y, X] logits."""
-        if return_segmentation and not self.segmentation_heads:
-            raise ValueError("Segmentation requires a model with both segmentation heads")
         if x.ndim != 5 or x.size(1) != 1 or len(set(x.shape[-3:])) != 1:
             raise ValueError("Expected single-channel cubes [batch, 1, z, y, x]")
         batch, side = x.size(0), x.size(-1)
@@ -129,7 +184,7 @@ class VoxelDiT2(nn.Module):
             t = rearrange(t, "batch -> batch 1")
         if t.shape not in ((1, 1), (batch, 1)):
             raise ValueError(f"Expected scalar time or one time per sample (batch={batch})")
-        # EM uses t=1 for degraded, whereas the ImageNet prior uses t=1 for clean.
+        # Embed progress from the degraded observation (t=1) toward the clean endpoint.
         phase = (1 - t) * torch.exp(torch.arange(128, device=x.device) * (-math.log(10) / 128))
         time = self.time(torch.cat([phase.cos(), phase.sin()], dim=-1))
         correction = None

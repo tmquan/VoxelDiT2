@@ -1,3 +1,3 @@
-from .cpt import MONITOR, VoxelDiT2CPTModule
+from .joint import PRECISIONS, VoxelDiT2Module
 
-__all__ = ["MONITOR", "VoxelDiT2CPTModule"]
+__all__ = ["PRECISIONS", "VoxelDiT2Module"]

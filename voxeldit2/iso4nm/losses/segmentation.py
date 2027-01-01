@@ -5,7 +5,8 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from ..transforms import measured
+from ..transforms import FINE, grid_validity, measured
+from ..transforms.shifts import shift_errors
 
 
 class SegmentationStats(NamedTuple):
@@ -30,11 +31,12 @@ class SegmentationStats(NamedTuple):
 
     def metrics(self, prefix):
         metrics = {}
-        for i, (head, metric) in enumerate((("foreground", "dice"), ("medial", "mae"))):
-            if self.counts[i] > 0:
-                metrics[f"{prefix}/{head}_loss"] = self.losses[i] / self.counts[i]
-                metrics[f"{prefix}/{head}_{metric}"] = self.scores[i] / self.counts[i]
-                metrics[f"{prefix}/{head}_seam"] = self.seams[i] / self.counts[i]
+        for i, count in enumerate(self.counts.tolist()):
+            if count:
+                head, metric = (("foreground", "dice"), ("medial", "mae"))[i]
+                metrics[f"{prefix}/{head}_loss"] = self.losses[i] / count
+                metrics[f"{prefix}/{head}_{metric}"] = self.scores[i] / count
+                metrics[f"{prefix}/{head}_seam"] = self.seams[i] / count
         return metrics
 
 
@@ -45,7 +47,17 @@ def _dice(pred, truth, valid):
     return (2 * overlap + 1e-6) / (mass + 1e-6)
 
 
-def face_seams(fine, patch):
+def segmentation_shift(logits, reference, origin, support, spacing):
+    """Use the original native label support; only probabilities move between views."""
+    keep = grid_validity(support, spacing, FINE, logits.shape[-3:])
+    errors, counts = shift_errors(
+        logits.float().sigmoid(), reference.float().sigmoid(), origin, keep
+    )
+    # A sigmoid would otherwise turn infinite reference logits into finite targets.
+    return torch.stack((errors.masked_fill(~torch.isfinite(reference).all(), torch.nan), counts))
+
+
+def face_seams(fine, patch, valid=None):
     """Mean squared step at patch faces, per sample and channel, beyond the slope beside it.
 
     The labels cannot say where a patch ends. A ramp that crosses a face costs nothing;
@@ -53,20 +65,31 @@ def face_seams(fine, patch):
     """
     if patch < 2 or fine.size(-1) < 2 * patch:
         return fine.new_zeros(fine.shape[:2])
-    terms = []
+
+    def stencil(volume, axis):
+        return volume.movedim(axis, -1)[..., patch - 2 :].unfold(-1, 4, patch)
+
+    total = count = 0
     for axis in (-3, -2, -1):
-        lines = fine.movedim(axis, -1)
-        before, last = lines[..., patch - 2 : -2 : patch], lines[..., patch - 1 : -1 : patch]
-        first, after = lines[..., patch::patch], lines[..., patch + 1 :: patch]
+        before, last, first, after = stencil(fine, axis).unbind(-1)
         excess = (first - last) - 0.5 * ((last - before) + (after - first))
-        terms.append(excess.square().mean((-3, -2, -1)))
-    return torch.stack(terms).mean(0)
+        error = excess.square()
+        if valid is None:
+            count += error[0, 0].numel()
+        else:
+            support = stencil(valid, axis).all(-1)
+            error = error * support
+            count = count + support.sum((-3, -2, -1))
+        total = total + error.sum((-3, -2, -1))
+    return total / (count if valid is None else count.clamp_min(1))
 
 
-def segmentation_loss(logits, targets, spacing, valid, *, patch=0, on_prediction=None):
+def segmentation_loss(
+    logits, targets, spacing, valid, *, patch=0, on_prediction=None, probabilities=False
+):
     """Compute masked losses per native crop, leaving cross-rank normalization to Lightning."""
     with torch.autocast(logits.device.type, enabled=False):
-        fine = logits.float().sigmoid()
+        fine = logits.float() if probabilities else logits.float().sigmoid()
         native, target = measured(fine, targets, spacing)
         if native.shape != target.shape:
             raise ValueError("Expected two native target channels aligned with the image")
@@ -90,7 +113,8 @@ def segmentation_loss(logits, targets, spacing, valid, *, patch=0, on_prediction
         present = sizes > 0
         losses = torch.stack((mask_loss, medial_loss), dim=1)
         losses = (losses * present).sum(0).masked_fill(~torch.isfinite(logits).all(), torch.nan)
-        seams = (face_seams(fine, patch) * present).sum(0)
+        fine_keep = grid_validity(keep, spacing, FINE, fine.shape[-3:]) if patch else None
+        seams = face_seams(fine, patch, fine_keep).sum(0)
 
         with torch.no_grad():
             dice = _dice((mask >= 0.5).float(), foreground, mask_valid)

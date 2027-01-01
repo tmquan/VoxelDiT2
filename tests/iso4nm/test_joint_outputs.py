@@ -50,12 +50,12 @@ def test_segmentation_preview_keeps_mask_and_color_separate_from_valid_zero():
     assert capture_segmentation(raw, FINE, fine, native, target, torch.zeros_like(keep)) is None
 
 
-def test_both_segmentation_images_are_logged_from_paired_crops_only(sft_cfg, tmp_path, events, fit):
+def test_both_segmentation_images_are_logged_from_paired_crops_only(cfg, tmp_path, events, fit):
     # The first validation view is unpaired, just as CREMI C+ sorts before C.
     with h5py.File(tmp_path / "EM/extra.h5", "w") as f:
         f["main"] = np.random.default_rng(2).integers(100, 200, (24, 24, 24), dtype=np.uint8)
-    sft_cfg["data"]["datasets"]["EM"]["val"].append("extra.h5")
-    sft_cfg["data"]["steps_per_epoch"] = 2
+    cfg["data"]["datasets"]["EM"]["val"].append("extra.h5")
+    cfg["data"]["steps_per_epoch"] = 2
     fit(steps=3)
     log = events()
     for stage in ("train", "val"):
@@ -67,23 +67,24 @@ def test_both_segmentation_images_are_logged_from_paired_crops_only(sft_cfg, tmp
         assert [s.step for s in log.Scalars(f"val/EM/{metric}")] == [2, 3]
     losses = [s.value for s in log.Scalars("val/mean_segmentation_loss")]
     expected = [
-        (b.value + m.value) / 2
-        for b, m in zip(
+        (f.value + m.value) / 2
+        for f, m in zip(
             log.Scalars("val/foreground_loss"), log.Scalars("val/medial_loss"), strict=True
         )
     ]
     assert losses == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("options", [{}, {"origins": 4, "smooth_correction": True}])
 def test_joint_export_preserves_main_and_uses_uncorrected_t1_scores(
-    tiny_grids, tmp_path, monkeypatch
+    tiny_grids, tmp_path, monkeypatch, options
 ):
     src, plain, joint = (tmp_path / name for name in ("em.h5", "plain.h5", "joint.h5"))
     with h5py.File(src, "w") as f:
         raw = f.create_dataset("main", data=np.full((5, 12, 11), 102, dtype=np.uint8))
         raw.attrs["origin_zyx_nm"] = (123, 45, 67)
         raw.attrs["resolution_zyx_nm"] = (30, 6, 6)
-    model = VoxelDiT2(4, 16, 1, 2, segmentation=True)
+    model = VoxelDiT2(4, 16, 1, 2, ar=False)
     calls = []
 
     def predict(x, t, spacing, *, return_segmentation=False):
@@ -94,9 +95,9 @@ def test_joint_export_preserves_main_and_uses_uncorrected_t1_scores(
         return x
 
     monkeypatch.setattr(model, "forward", predict)
-    predict_volume(model, src, plain, 16, steps=3)
+    predict_volume(model, src, plain, 16, steps=3, **options)
     assert not calls
-    predict_volume(model, src, joint, 16, steps=3, segmentation=True)
+    predict_volume(model, src, joint, 16, steps=3, segmentation=True, **options)
     assert len(calls) > 1 and set(calls) == {1}
     with h5py.File(plain, "r") as a, h5py.File(joint, "r") as b:
         assert set(a) == {"main"} and set(b) == {"main", "foreground", "medial"}
@@ -111,36 +112,34 @@ def test_joint_export_preserves_main_and_uses_uncorrected_t1_scores(
             np.testing.assert_array_equal(ds[:], value)
 
 
-def test_export_refuses_missing_heads_nonfinite_scores_and_insufficient_space(
-    tiny_grids, tmp_path, monkeypatch
-):
+def test_export_refuses_nonfinite_scores_and_insufficient_space(tiny_grids, tmp_path, monkeypatch):
     src, dst = tmp_path / "em.h5", tmp_path / "joint.h5"
     with h5py.File(src, "w") as f:
         f["main"] = np.full((16, 16, 16), 91, dtype=np.uint8)
-    with pytest.raises(ValueError, match="SFT"):
-        predict_volume(VoxelDiT2(4, 16, 1, 2), src, dst, 16, FINE, segmentation=True)
-    model = VoxelDiT2(4, 16, 1, 2, segmentation=True)
+    model = VoxelDiT2(4, 16, 1, 2)
     with monkeypatch.context() as patch:
         patch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=2**20 + 2 * 16**3))
         with pytest.raises(OSError, match="available"):
             predict_volume(model, src, dst, 16, FINE, segmentation=True)
     with torch.no_grad():
         model.segmentation_heads["medial"].bias.fill_(torch.inf)
-    with pytest.raises(FloatingPointError, match="segmentation"):
-        predict_volume(model, src, dst, 16, FINE, segmentation=True)
+    for origins in (1, 4):
+        with pytest.raises(FloatingPointError, match="segmentation"):
+            predict_volume(model, src, dst, 16, FINE, segmentation=True, origins=origins)
     assert list(tmp_path.iterdir()) == [src]
 
 
-def test_segmentation_switch_uses_the_sft_directory(tmp_path, monkeypatch):
+def test_joint_export_passes_inference_options(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.argv", ["inference", "source.h5", "output.h5", "--segmentation"])
-    run = tmp_path / "outputs/sft_lightning"
+    args = ["inference", "source.h5", "output.h5", "--segmentation"]
+    monkeypatch.setattr("sys.argv", args + ["--origins", "4", "--smooth-correction"])
+    run = tmp_path / "outputs/joint_scratch"
     run.mkdir(parents=True)
     (run / "best.ckpt").touch()
-    model = Mock()
-    load, export = Mock(return_value=(model, 480)), Mock()
+    load, export = Mock(return_value=(Mock(), 480)), Mock()
     monkeypatch.setattr(inference, "load_model", load)
     monkeypatch.setattr(inference, "predict_volume", export)
     inference.main()
     assert load.call_args.args[0].resolve() == run / "best.ckpt"
     assert export.call_args.kwargs["segmentation"]
+    assert export.call_args.kwargs["origins"] == 4 and export.call_args.kwargs["smooth_correction"]

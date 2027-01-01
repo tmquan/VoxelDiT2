@@ -11,7 +11,7 @@ import pytest
 import torch
 import yaml
 
-from voxeldit2.iso4nm.datasets import CPTDataModule, Crops
+from voxeldit2.iso4nm.datasets import Crops, JointDataModule
 from voxeldit2.iso4nm.datasets.targets import (
     Labels,
     _local_thickness,
@@ -27,20 +27,19 @@ def _has_cucim():
     return all(importlib.util.find_spec(name) for name in ("cupy", "cucim"))
 
 
-def test_sft_keeps_cpt_splits_and_only_pairs_annotated_volumes():
-    cpt, sft = (
-        yaml.safe_load(Path(f"configs/iso4nm_{mode}.yaml").read_text()) for mode in ("cpt", "sft")
-    )
-    pairs = sft["data"]["label_pairs"]
+def test_joint_splits_only_pair_annotated_volumes():
+    data = yaml.safe_load(Path("configs/iso4nm_joint_scratch.yaml").read_text())["data"]
+    pairs = data["label_pairs"]
     mapping = {pair["raw"]: pair["label"] for pair in pairs}
     assert len(mapping) == len(set(mapping.values())) == len(pairs) == 17
-    counts = {"train": 0, "val": 0}
-    for name, spec in cpt["data"]["datasets"].items():
-        current = sft["data"]["datasets"][name]
-        assert all(current[k] == v for k, v in spec.items())
-        for split in counts:
-            counts[split] += sum(f"{name}/{path}" in mapping for path in current[split])
-    assert counts == {"train": 13, "val": 4}
+    groups = data["datasets"]
+    assert groups["SNEMI3D"]["exclude_z"] == [1049, 1305]
+    train, val = (
+        {f"{name}/{path}" for name, spec in groups.items() for path in spec[split]}
+        for split in ("train", "val")
+    )
+    assert len(train) == 18 and len(val) == 7 and train.isdisjoint(val)
+    assert len(train & mapping.keys()) == 13 and len(val & mapping.keys()) == 4
     assert not any("+" in path or "FIB-SEM" in path for path in mapping)
     assert mapping["SNEMI3D/AC4_cc_inputs.h5"] == "SNEMI3D/AC4_labels.h5"
     assert all(
@@ -170,9 +169,7 @@ def test_unknown_interfaces_are_not_negative_examples_or_distance_seeds():
     assert (medial[..., :7] == -1).all()
     assert (foreground[..., 9:11] == 0).all() and (foreground[..., [7, 8, 11]] == 1).all()
     assert (medial[..., -1] == 1).all()
-    np.testing.assert_array_equal(
-        native_targets(ids.astype(np.uint64), FINE), (foreground, medial)
-    )
+    np.testing.assert_array_equal(native_targets(ids.astype(np.uint64), FINE), (foreground, medial))
     background, _ = native_targets(ids, FINE, zero_is_background=True)
     # Known background and the instance voxels facing it are both supervised zeros.
     assert (background[..., 4:7] == 0).all() and (background[..., 2] == -1).all()
@@ -252,7 +249,7 @@ def test_halo_normalizes_before_trimming_and_does_not_cross_holdout():
     assert (foreground == 1).all() and (medial == -1).all()
 
 
-def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
+def test_paired_retry_alignment_and_worker_transport(cfg, tmp_path):
     raw = np.broadcast_to(np.arange(100, 164, dtype=np.uint8)[:, None, None], (64, 16, 16)).copy()
     raw[12] = 0  # index 1 rejects z=10 and accepts z=28, then z=29
     ids = np.ones(raw.shape, np.uint64)
@@ -260,7 +257,7 @@ def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
     for filename, volume in (("EM/train.h5", raw), ("labels/train.h5", ids)):
         with h5py.File(tmp_path / filename, "w") as f:
             f["main"] = volume
-    config = {**sft_cfg["data"], "crop": 16, "seed": 42, "batch_size": 2}
+    config = {**cfg["data"], "crop": 16, "seed": 42, "batch_size": 2}
     paired = Crops(config, True)
     unpaired = Crops({**config, "label_pairs": None}, True)
     for index in (1, 3, 4, 7):
@@ -288,9 +285,9 @@ def test_paired_retry_alignment_and_worker_transport(sft_cfg, tmp_path):
         assert torch.equal(late.raw.cpu(), paired[index].raw)
 
 
-def test_stored_targets_are_crops_of_the_whole_volume_and_must_be_current(sft_cfg, tmp_path):
+def test_stored_targets_are_crops_of_the_whole_volume_and_must_be_current(cfg, tmp_path):
     labels, cache = tmp_path / "labels/train.h5", tmp_path / "targets"
-    data = {**sft_cfg["data"], "crop": 16, "seed": 42, "batch_size": 2}
+    data = {**cfg["data"], "crop": 16, "seed": 42, "batch_size": 2}
     path = write_target_file(labels, target_file(cache, "labels/train.h5"), FINE, False)
     with h5py.File(labels, "r") as f, h5py.File(path, "r") as g:
         whole = native_targets(f["main"][...], FINE, zero_is_background=False)
@@ -305,20 +302,39 @@ def test_stored_targets_are_crops_of_the_whole_volume_and_must_be_current(sft_cf
         # Stored targets are read by the workers and never wait for the device.
         assert torch.is_tensor(deferred.read_candidates(index).crop.targets)
     # Validation has its own label volume, with nothing stored for it.
-    assert "targets" not in Crops({**data, "target_cache": str(cache)}, False).manifest[
-        "EM/val.h5"
-    ]["label"]
+    assert (
+        "targets"
+        not in Crops({**data, "target_cache": str(cache)}, False).manifest["EM/val.h5"]["label"]
+    )
     stat = labels.stat()
     os.utime(labels, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
     with pytest.raises(ValueError, match="stale targets"):
         Crops({**data, "target_cache": str(cache)}, True)
 
 
+def test_preflight_retries_a_training_crop_that_misses_sparse_labels(cfg, monkeypatch):
+    data = Crops(dict(cfg["data"], crop=16, seed=42), training=True)
+    sample = data._samples
+    attempts = []
+
+    def sparse(*args):
+        crops, entry = sample(*args)
+        attempts.append(entry)
+        if len(attempts) == 1:
+            for target in crops[0][2:]:
+                target.fill(-1)
+        return crops, entry
+
+    monkeypatch.setattr(data, "_samples", sparse)
+    data.check_crops()
+    assert len(attempts) == 2 and attempts[0] is attempts[1]
+
+
 @pytest.mark.parametrize(
     "fault", ["shape", "float", "spacing", "axes", "origin", "alias", "typo", "empty"]
 )
-def test_pair_checks_reject_incompatible_or_unusable_labels(sft_cfg, tmp_path, fault):
-    data = sft_cfg["data"]
+def test_pair_checks_reject_incompatible_or_unusable_labels(cfg, tmp_path, fault):
+    data = cfg["data"]
     file = tmp_path / "labels/train.h5"
     if fault == "typo":
         data["label_pairs"][0]["raw"] = "EM/oops.h5"
@@ -344,4 +360,4 @@ def test_pair_checks_reject_incompatible_or_unusable_labels(sft_cfg, tmp_path, f
             else:
                 f["main"][:] = 0
     with pytest.raises(ValueError, match=r"(?i)label|integer main"):
-        CPTDataModule(**data, crop=16, seed=42).check_inputs()
+        JointDataModule(**data, crop=16, seed=42).check_inputs()

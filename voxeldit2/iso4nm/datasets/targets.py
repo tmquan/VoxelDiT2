@@ -255,8 +255,9 @@ def resolve_targets(labels):
 
             # Share torch's stream so the IDs have arrived and the consumer can wait for us.
             stream = torch.cuda.current_stream(item.ids.device)
-            with cupy.cuda.Device(item.ids.device.index), cupy.cuda.ExternalStream(
-                stream.cuda_stream
+            with (
+                cupy.cuda.Device(item.ids.device.index),
+                cupy.cuda.ExternalStream(stream.cuda_stream),
             ):
                 ids = cupy.asarray(item.ids).view(item.dtype)
                 targets = native_targets(

@@ -9,25 +9,20 @@ import torch
 import yaml
 
 from scripts.split_fibsem import split_fibsem
-from voxeldit2.iso4nm.datasets import CPTDataModule
-from voxeldit2.iso4nm.modules import VoxelDiT2CPTModule
+from voxeldit2.iso4nm.datasets import Crops, JointDataModule
+from voxeldit2.iso4nm.modules import VoxelDiT2Module
 from voxeldit2.iso4nm.transforms import native_shape
 from voxeldit2.train import main
 
-CONFIG = "configs/iso4nm_cpt.yaml"
+CONFIG = "configs/iso4nm_joint_scratch.yaml"
 
 
 @pytest.mark.parametrize(
     "override",
     [
-        "model.init",
-        "model.init=",
-        "model.init=~",
-        "model.init=#weights.ckpt",
-        "model.init= #local weights",
-        "model.init=~ #local weights",
-        "model.init=false",
-        "model.init=''",
+        "model.init=weights.ckpt",
+        "model.segmentation=false",
+        "model.segmentation_warmup=100",
         "trainer.max_steps=true",
         "trainer.num_sanity_val_steps=-1",
         "trainer.num_sanity_val_steps=1.5",
@@ -46,6 +41,14 @@ CONFIG = "configs/iso4nm_cpt.yaml"
         "model.rotation_every=true",
         "model.rotation_weight=-0.1",
         "model.rotation_weight=.inf",
+        "model.patch_halo=-1",
+        "model.patch_halo=9",
+        "model.patch_halo=0.5",
+        "model.spatial_refinement=1",
+        "model.shift_every=0",
+        "model.reconstruction_shift_weight=.inf",
+        "model.foreground_shift_weight=.nan",
+        "model.medial_shift_weight=-0.1",
         "model.mse_weight=.inf",
         "model.mae_weight=-0.1",
         "model.reconstruction_seam_weight=.nan",
@@ -70,9 +73,9 @@ def test_invalid_training_override_is_rejected(override, monkeypatch):
         assert error.value.code != 0
 
 
-def test_missing_initializer_is_an_input_error(cfg, tmp_path):
-    cfg["model"]["init"] = str(tmp_path / "missing.ckpt")
-    with pytest.raises(FileNotFoundError, match="missing.ckpt"):
+def test_no_label_pairs_is_an_input_error(cfg, tmp_path):
+    cfg["data"]["label_pairs"] = []
+    with pytest.raises(ValueError, match="label_pairs"):
         main({"fit": {**cfg, "check": True}})
     assert not (tmp_path / "run").exists()
 
@@ -85,7 +88,6 @@ def test_invalid_attention_heads_fail_before_preflight():
                 "-c",
                 CONFIG,
                 "--check",
-                "--model.init=null",
                 "--model.width=16",
                 "--model.heads=4",
             ]
@@ -104,8 +106,8 @@ def test_isotropic_grids_and_patch_counts(overrides, side, token_counts, batch_s
         main(["fit", "-c", CONFIG, "--check", *overrides, f"--data.batch_size={batch_size}"])
     assert exit_info.value.code == 0
     module, data = check.call_args.args
-    assert isinstance(module, VoxelDiT2CPTModule) and module.automatic_optimization
-    assert isinstance(data, CPTDataModule)
+    assert isinstance(module, VoxelDiT2Module) and module.automatic_optimization
+    assert isinstance(data, JointDataModule)
     assert (
         data.hparams.crop == module.hparams.crop == side and data.hparams.batch_size == batch_size
     )
@@ -150,9 +152,9 @@ def test_fibsem_config_uses_disjoint_virtual_views(tmp_path):
         split_fibsem(folder)
 
     spec = yaml.safe_load(Path(CONFIG).read_text())["data"]["datasets"]["FIB-SEM"]
-    data = CPTDataModule(str(tmp_path), {"FIB-SEM": spec}, crop=480, seed=42)
-    data.setup("fit")
-    for split, dataset in (("train", data.train_set), ("val", data.val_set)):
+    data = dict(data_root=tmp_path, datasets={"FIB-SEM": spec}, crop=480, seed=42, batch_size=2)
+    for split in ("train", "val"):
+        dataset = Crops(data, training=split == "train")
         assert set(dataset.manifest) == {f"FIB-SEM/{name}/{split}.h5" for name in sources}
         for name, (_, shape) in sources.items():
             start, stop = (0, 4608) if split == "train" else (5120, shape[0])
@@ -179,13 +181,13 @@ def test_check_rejects_blank_inputs_before_a_run(cfg, tmp_path, split):
     assert not (tmp_path / "run").exists()
 
 
-def test_legacy_directory_and_pt_files_are_never_training_inputs(cfg, tmp_path, fit):
+def test_nonempty_directory_and_non_native_files_are_rejected(cfg, tmp_path, fit):
     run = tmp_path / "run"
     run.mkdir()
     (run / "last.pt").write_bytes(b"previous run")
     with pytest.raises(FileExistsError):
         fit()
-    with pytest.raises(ValueError, match="inference-only"):
+    with pytest.raises(ValueError, match="native joint"):
         main({"fit": {**cfg, "ckpt_path": str(run / "last.pt")}})
     assert {p.name: p.read_bytes() for p in run.iterdir()} == {"last.pt": b"previous run"}
 

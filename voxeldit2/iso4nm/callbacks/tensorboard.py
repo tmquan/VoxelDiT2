@@ -11,7 +11,8 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 from pytorch_lightning.loggers import TensorBoardLogger
 
-from ..metrics import MONITOR, SFT_MONITOR, VALIDATION_KEYS
+from ..metrics import MONITOR, RECONSTRUCTION_MAE, VALIDATION_KEYS
+from ..metrics.artifacts import ArtifactMetrics
 
 
 def log_panel(writer, step, stage, name, rows, *, sample_step):
@@ -150,7 +151,7 @@ def _shared_panel(trainer, panel):
     return trainer.strategy.broadcast(panel if trainer.global_rank == owner else None, src=owner)
 
 
-class CPTLogging(pl.Callback):
+class JointLogging(pl.Callback):
     """Report named Lightning metrics and render detached previews on rank zero."""
 
     def __init__(self, logger=None):
@@ -168,9 +169,8 @@ class CPTLogging(pl.Callback):
         if trainer.is_global_zero:
             if trainer.ckpt_path:
                 self.report(f"Resuming {trainer.ckpt_path} at step {trainer.global_step}")
-            stage = "SFT" if pl_module.model.segmentation_heads else "CPT"
             self.report(
-                f"VoxelDiT2 {stage} | {sum(p.numel() for p in pl_module.parameters()):,} parameters | "
+                f"VoxelDiT2 joint | {sum(p.numel() for p in pl_module.parameters()):,} parameters | "
                 f"{pl_module.hparams.crop}³ | {trainer.world_size} ranks × "
                 f"{trainer.datamodule.hparams.batch_size} crops | {trainer.default_root_dir}"
             )
@@ -242,6 +242,10 @@ class CPTLogging(pl.Callback):
             return
         steps = pl_module.hparams.val_diffusion_steps
         sampler = f"{steps} Euler step{'s' if steps != 1 else ''} + correction"
+        if pl_module.val_origins == 4:
+            sampler += ", four origins"
+        if pl_module.smooth_correction:
+            sampler += ", three smooth updates"
         if trainer.sanity_checking:
             self.report(f"Sanity check: {batch[0]}, {sampler}")
             return
@@ -258,8 +262,7 @@ class CPTLogging(pl.Callback):
     ):
         if trainer.sanity_checking:
             return
-        if pl_module.model.segmentation_heads:
-            self._log_segmentation(trainer, "val", batch[0], outputs["seg_preview"])
+        self._log_segmentation(trainer, "val", batch[0], outputs["seg_preview"])
         if not trainer.is_global_zero:
             return
         for logger in trainer.loggers:
@@ -281,14 +284,20 @@ class CPTLogging(pl.Callback):
                 if prefix + "corrected/mae" in metrics:
                     values = " ".join(f"{k}={metrics[prefix + k]:.4f}" for k in VALIDATION_KEYS)
                     self.report(f"{self.validation_label} {name} native {values}")
-            mae = metrics[MONITOR]
+                    if pl_module.artifact_metrics:
+                        values = " ".join(
+                            f"{k}={metrics[prefix + k]:.6f}"
+                            for k in ArtifactMetrics.keys
+                            if prefix + k in metrics
+                        )
+                        self.report(f"{self.validation_label} {name} artifacts {values}")
+            mae = metrics[RECONSTRUCTION_MAE]
             self.report(f"{self.validation_label} mean_corrected_mae={mae:.6f}")
-            if SFT_MONITOR in metrics:
-                self.report(
-                    f"{self.validation_label} mean_segmentation_loss={metrics[SFT_MONITOR]:.6f} "
-                    f"foreground_dice={metrics['val/foreground_dice']:.5f} "
-                    f"medial_mae={metrics['val/medial_mae']:.5f}"
-                )
+            self.report(
+                f"{self.validation_label} mean_segmentation_loss={metrics[MONITOR]:.6f} "
+                f"foreground_dice={metrics['val/foreground_dice']:.5f} "
+                f"medial_mae={metrics['val/medial_mae']:.5f}"
+            )
 
     def _log_segmentation(self, trainer, stage, name, local):
         loggers = [logger for logger in trainer.loggers if isinstance(logger, TensorBoardLogger)]
@@ -306,10 +315,9 @@ class CPTLogging(pl.Callback):
             )
 
     def on_train_epoch_end(self, trainer, pl_module):
-        if pl_module.model.segmentation_heads:
-            for name, *_ in trainer.datamodule.train_set.groups:
-                self._log_segmentation(trainer, "train", name, self.train_segmentation.get(name))
-            self.train_segmentation.clear()
+        for name, *_ in trainer.datamodule.train_set.groups:
+            self._log_segmentation(trainer, "train", name, self.train_segmentation.get(name))
+        self.train_segmentation.clear()
         if not trainer.is_global_zero:
             return
         for logger in trainer.loggers:

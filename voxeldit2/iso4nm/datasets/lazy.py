@@ -49,9 +49,18 @@ class Candidates(NamedTuple):
     images: list[torch.Tensor]
 
 
+def _valid_range(low, high):
+    # The divisor is rounded separately from the endpoints.
+    return (
+        0 <= low < high <= 255 and np.float32(low) < np.float32(high) and np.float32(high - low) > 0
+    )
+
+
 def normalize(pixels, bounds):
     """Apply per-volume calibration to native uint8 samples without modifying them."""
     low, high = bounds
+    if not _valid_range(low, high):
+        raise ValueError(f"Invalid intensity range: {bounds}")
     raw = pixels.to(dtype=torch.float32, copy=True).sub_(low)
     # A device scalar keeps CUDA from rounding a reciprocal before the divide.
     return raw.div_(raw.new_full((), high - low)).clamp_(0, 1)
@@ -89,7 +98,7 @@ def intensity_range(path):
         return 0.0, 255.0
     bounds = json.loads(sidecar.read_text())
     lo, hi = float(bounds["min"]), float(bounds["max"])
-    if not 0 <= lo < hi <= 255:
+    if not _valid_range(lo, hi):
         raise ValueError(f"Invalid intensity range in {sidecar}")
     return lo, hi
 
@@ -155,11 +164,11 @@ def _crop(
 
     source = raw.file.filename if isinstance(raw, h5py.Dataset) else "volume"
     sample = _select(draw, low, validation_shape, source)
-    if labels is None:
-        return sample
     if stored is not None:
         # Whole-volume targets were computed once. A crop of them needs no distance transform.
         return (*sample, *stored[(slice(None), *region)])
+    if labels is None:
+        return sample
     # Only the accepted draw incurs a label read and a distance transform.
     if defer:
         return (*sample, read_labels(labels, region, spacing, exclude_z, zero_is_background))
@@ -322,8 +331,10 @@ class Crops(Dataset):
         exclude_z = spec.get("exclude_z") if self.training else None
         covered = None if self.training else native_shape(self.side, entry["spacing"], cover=False)
         label = entry.get("label")
-        label_file = h5py.File(self.root / label["path"], "r") if label else nullcontext()
         stored = label.get("targets") if label else None
+        label_file = (
+            h5py.File(self.root / label["path"], "r") if label and not stored else nullcontext()
+        )
         target_file = h5py.File(stored, "r") if stored else nullcontext()
         with label_file as lf, target_file as tf, h5py.File(path, "r") as f:
             raw = f["main"]
@@ -353,10 +364,15 @@ class Crops(Dataset):
         for group, (name, spec, files) in enumerate(self.groups):
             if self.training:
                 for path in files:
-                    samples, entry = self._samples(spec, path, rng, 1)
-                    if "label" in entry:
+                    # A usable EM crop can miss sparse annotations. Validation stays fixed.
+                    for _ in range(4):
+                        samples, entry = self._samples(spec, path, rng, 1)
+                        if "label" not in entry:
+                            break
                         batch = self._assemble(name, samples, entry, rng).normalized()
-                        coverage[path] = self._coverage(batch)
+                        coverage[path] = coverage.get(path, 0) + self._coverage(batch)
+                        if coverage[path].all():
+                            break
             else:
                 for index in self.validation_indices(group):
                     batch = self[index]

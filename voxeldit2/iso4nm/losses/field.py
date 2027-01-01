@@ -16,6 +16,8 @@ from ..transforms import (
     target_validity,
     valid_mean,
 )
+from ..transforms.shifts import shift_errors, shifted_crop
+from .segmentation import segmentation_shift
 
 
 def seam_loss(correction, patch, valid=None):
@@ -60,13 +62,17 @@ def flow_loss(
     section_axes=0,
     section_dropout=0.0,
     mse_weight=1.0,
-    mae_weight=0.1,
-    seam_weight=0.05,
+    mae_weight=1.0,
+    seam_weight=0.2,
     rotation_weight=0.0,
     rotation_plane=0,
+    shift=None,
+    shift_support=None,
     on_prediction=None,
     return_segmentation=False,
 ):
+    if shift_support is not None and (not return_segmentation or shift is None):
+        raise ValueError("Label support requires a paired shift probe")
     rng = torch.Generator(device=raw.device).manual_seed(seed)
     samples, sample_mask = observed_samples(
         raw, spacing, observed, side, valid, rng, section_axes=section_axes
@@ -91,6 +97,18 @@ def flow_loss(
             observed,
             rotation_plane,
         )
+    if shift is not None:
+        # Probe the exact flow state, including its noise, time and any synthetic gap.
+        with torch.no_grad():
+            moved = predict_clean(
+                model,
+                shifted_crop(state[:1], shift),
+                t[:1],
+                observed,
+                return_segmentation=shift_support is not None,
+            )
+            if shift_support is not None:
+                moved, moved_logits = moved
     if return_segmentation:
         pred, logits = predict_clean(model, state, t, observed, return_segmentation=True)
     else:
@@ -110,4 +128,11 @@ def flow_loss(
         rotation = valid_mean((pred[:1] - reference).abs(), fine_mask[:1])
     loss = mse_weight * mse + mae_weight * mae + seam_weight * seam + rotation_weight * rotation
     result = loss, mae.detach(), seam.detach(), rotation.detach(), (dropped >= 0).float().mean()
+    if shift is not None:
+        image = shift_errors(pred[:1], moved, shift, fine_mask[:1])
+        heads = image.new_zeros(2, 2)
+        if shift_support is not None:
+            support = supervised[:1] & shift_support[:1]
+            heads = segmentation_shift(logits[:1], moved_logits, shift, support, spacing)
+        result += (torch.cat((image, heads), dim=1),)
     return (result, logits) if return_segmentation else result

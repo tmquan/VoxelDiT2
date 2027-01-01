@@ -3,7 +3,6 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
-import yaml
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from voxeldit2.iso4nm.datasets import Crops
@@ -19,37 +18,49 @@ def tiny_grids(monkeypatch):
 
 @pytest.fixture
 def cfg(tmp_path, tiny_grids):
+    """Tiny joint run with uint64 IDs that would collide in floating point."""
     folder = tmp_path / "EM"
     folder.mkdir()
-    rng = np.random.default_rng(42)
-    for name in ("train", "val"):
-        with h5py.File(folder / f"{name}.h5", "w") as f:
-            f["main"] = rng.integers(0, 256, (24, 24, 24), dtype=np.uint8)
-    config = yaml.safe_load(Path("configs/iso4nm_cpt.yaml").read_text())
-    config["trainer"].update(accelerator="cpu", max_steps=1, default_root_dir=str(tmp_path / "run"))
-    config["model"].update(crop=16, patch=4, width=32, heads=4, depth=1, init=None)
-    config["data"].update(data_root=str(tmp_path), workers=0, batch_size=1)
-    config["data"]["datasets"] = {
-        "EM": {"train": ["*.h5"], "val": ["val.h5"], "spacing": list(FINE)}
-    }
-    return config
-
-
-@pytest.fixture
-def sft_cfg(cfg, tmp_path):
-    """One paired source per split, using distinct uint64 IDs that would collide in FP32."""
     (tmp_path / "labels").mkdir()
     ids = np.full((24, 24, 24), 2**63 + 7, dtype=np.uint64)
     ids[:, :, 12:] += 1
     pairs = []
-    for split in ("train", "val"):
-        path = f"labels/{split}.h5"
+    rng = np.random.default_rng(42)
+    for name in ("train", "val"):
+        with h5py.File(folder / f"{name}.h5", "w") as f:
+            f["main"] = rng.integers(0, 256, ids.shape, dtype=np.uint8)
+        path = f"labels/{name}.h5"
         with h5py.File(tmp_path / path, "x") as f:
             f["main"] = ids
-        pairs.append({"raw": f"EM/{split}.h5", "label": path})
-    cfg["model"]["segmentation"] = True
-    cfg["data"]["label_pairs"] = pairs
-    return cfg
+        pairs.append({"raw": f"EM/{name}.h5", "label": path})
+    return {
+        "seed_everything": 42,
+        "trainer": {
+            "accelerator": "cpu",
+            "devices": 1,
+            "max_steps": 1,
+            "default_root_dir": str(tmp_path / "run"),
+            "enable_model_summary": False,
+        },
+        "model": {
+            "crop": 16,
+            "patch": 4,
+            "patch_halo": 1,
+            "width": 32,
+            "heads": 4,
+            "depth": 1,
+            "lr": 1e-5,
+        },
+        "data": {
+            "data_root": str(tmp_path),
+            "workers": 0,
+            "batch_size": 1,
+            "label_pairs": pairs,
+            "gpu_targets": False,
+            "target_cache": None,
+            "datasets": {"EM": {"train": ["*.h5"], "val": ["val.h5"], "spacing": list(FINE)}},
+        },
+    }
 
 
 @pytest.fixture

@@ -1,9 +1,9 @@
-from .datamodule import CPTDataModule
+from .datamodule import JointDataModule
 from .lazy import CropBatch, Crops, intensity_range, normalize, raw_spacing
 from .sections import section_validity
 
 __all__ = [
-    "CPTDataModule",
+    "JointDataModule",
     "CropBatch",
     "Crops",
     "intensity_range",

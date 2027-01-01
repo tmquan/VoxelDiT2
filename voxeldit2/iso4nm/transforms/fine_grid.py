@@ -136,10 +136,33 @@ def measured(pred, raw, spacing):
 
 
 def grid_validity(valid, src, dst, shape):
-    """A sample is trustworthy only if every contributor is trustworthy."""
+    """Require every physically overlapping cell, not the neighbours of an interpolated centre."""
     if valid is None:
         return None
-    return resample((~valid).float(), src, dst, shape) == 0
+    if tuple(dst) != FINE:
+        return resample((~valid).float(), src, dst, shape) == 0
+
+    # Only complete native measurements participate in fine-grid supervision.
+    cells = grid_shape(shape, dst, src, cover=False)
+    covered = grid_shape(cells, src, dst, cover=False)
+    if not all(covered):
+        return valid.new_zeros((*valid.shape[:-3], *shape))
+    z, y, x = cells
+    keep = valid[..., :z, :y, :x]
+    repeats = [1, 1, 1]
+    for axis, (m, pitch, n, fine) in enumerate(zip(cells, src, covered, dst, strict=True), -3):
+        if pitch % fine == 0:
+            repeats[axis] = int(pitch / fine)
+        else:
+            weights = _averages(m, pitch, n, fine, 0, valid.device)
+            keep = _apply_axis((~keep).float(), weights.float(), axis) == 0
+    if max(repeats) > 1:
+        dz, dy, dx = repeats
+        keep = repeat(keep, "... z y x -> ... (z dz) (y dy) (x dx)", dz=dz, dy=dy, dx=dx)
+    if covered != tuple(shape):
+        dz, dy, dx = (n - m for n, m in zip(shape, covered, strict=True))
+        keep = F.pad(keep, (0, dx, 0, dy, 0, dz), value=False)
+    return keep
 
 
 def target_validity(raw, valid):
@@ -172,6 +195,23 @@ def measurement_error(pred, samples, spacing, valid=None, offset=(0, 0, 0)):
     if valid.shape != samples.shape or valid.dtype != torch.bool:
         raise ValueError("Validity must be a boolean mask matching the measurements")
     return error.masked_fill(~valid, 0)
+
+
+def smooth_residuals(pred, samples, spacing, offset=(0, 0, 0), *, valid=None):
+    """Three interpolated measurement residuals, before the final cell-average constraint."""
+    # The inverse resampling grid starts at the fine corner relative to the measured one.
+    inverse = tuple(-x for x in offset)
+    shape = pred.shape[-3:]
+    excluded = None
+    if valid is not None:
+        excluded = resample((~valid).float(), spacing, FINE, shape, inverse) > 0
+    for _ in range(3):
+        error = measurement_error(pred, samples, spacing, valid, offset)
+        update = resample(error, spacing, FINE, shape, inverse)
+        if excluded is not None:
+            update = update.masked_fill(excluded, 0)
+        pred = (pred + update).clamp_(0, 1)
+    return pred
 
 
 def match_measurements(pred, samples, spacing, offset=(0, 0, 0), *, valid=None):

@@ -1,16 +1,19 @@
-Dataset,Modality,Region,Name,Num crops,Subvolume size (count x X x Y x Z),Crop size (XYZ),Voxel size (XYZ nm),Voxel count,Source task,Source split
-SNEMI3D,ssSEM,Mouse S1 cortex,AC3_em,1,01 x 1024 x 1024 x 100,1024 x 1024 x 100,6 x 6 x 30,104857600,SFT,Test
-SNEMI3D,ssSEM,Mouse S1 cortex,AC3_cc,1,01 x 1024 x 1024 x 100,1024 x 1024 x 100,6 x 6 x 30,104857600,SFT,Test
-SNEMI3D,ssSEM,Mouse S1 cortex,AC4_em,1,01 x 1024 x 1024 x 100,1024 x 1024 x 100,6 x 6 x 30,104857600,SSL,Test
-SNEMI3D,ssSEM,Mouse S1 cortex,AC4_cc,1,01 x 1024 x 1024 x 100,1024 x 1024 x 100,6 x 6 x 30,104857600,SSL,Test
-SNEMI3D,ssSEM,Mouse S1 cortex,SNEMI3D train,1,01 x 1024 x 1024 x 100,1024 x 1024 x 100,6 x 6 x 30,104857600,SFT,Train
-SNEMI3D,ssSEM,Mouse S1 cortex,SNEMI3D test,1,01 x 1024 x 1024 x 100,1024 x 1024 x 100,6 x 6 x 30,104857600,SSL,Test
-Kasthuri,ssSEM,Mouse S1 cortex,Kasthuri cylinder (cc),1,01 x 5000 x 2900 x 300,5000 x 2900 x 300,6 x 6 x 30,4350000000,SFT,Train
-Kasthuri,ssSEM,Mouse S1 cortex,Kasthuri cropping (cc),1,01 x 5904 x 4816 x 1848,5904 x 4816 x 1848,6 x 6 x 30,52545411072,SSL,Train
-CREMI3D,ssTEM,Drosophila adult brain,"CREMI3D A, B",2,02 x 1250 x 1250 x 125,1250 x 1250 x 125,4 x 4 x 40,195312500,SFT,Train
-CREMI3D,ssTEM,Drosophila adult brain,CREMI3D C,1,01 x 1250 x 1250 x 125,1250 x 1250 x 125,4 x 4 x 40,195312500,SFT,Test
-CREMI3D,ssTEM,Drosophila adult brain,"CREMI3D A+, B+ padded",2,02 x 3072 x 3072 x 200,3072 x 3072 x 200,4 x 4 x 40,1887436800,SSL,Train
-CREMI3D,ssTEM,Drosophila adult brain,CREMI3D C+ padded,1,01 x 3072 x 3072 x 200,3072 x 3072 x 200,4 x 4 x 40,1887436800,SSL,Test
-MICRONS,ssTEM,Mouse visual cortex (minnie65),MICRONS filled,7,07 x 4096 x 4096 x 800,4096 x 4096 x 800,8 x 8 x 40,13421772800,SFT,Train
-MICRONS,ssTEM,Mouse visual cortex (minnie65),MICRONS x70000_y90000,1,01 x 4096 x 4096 x 800,4096 x 4096 x 800,8 x 8 x 40,13421772800,SFT,Test
-MICRONS,ssTEM,Mouse visual cortex (minnie65),MICRONS unlabeled,4,04 x 4096 x 4096 x 800,4096 x 4096 x 800,8 x 8 x 40,13421772800,SSL,Train
+Dataset,Modality,Region,Name,Volumes,Shape (XYZ),Voxel size (XYZ nm),Voxels per volume,Source split,Joint split,Label pairs,Notes
+SNEMI3D,ssSEM,Mouse S1 cortex,AC3_em,1,1024 x 1024 x 100,6 x 6 x 30,104857600,Test,unused,0,AC3_labels.h5; same image as SNEMI3D test
+SNEMI3D,ssSEM,Mouse S1 cortex,AC3_cc,1,1024 x 1024 x 100,6 x 6 x 30,104857600,Test,val,1,AC3_labels.h5
+SNEMI3D,ssSEM,Mouse S1 cortex,AC4_em,1,1024 x 1024 x 100,6 x 6 x 30,104857600,Test,unused,0,AC4_labels.h5; same tissue as SNEMI3D train
+SNEMI3D,ssSEM,Mouse S1 cortex,AC4_cc,1,1024 x 1024 x 100,6 x 6 x 30,104857600,Test,val,1,AC4_labels.h5
+SNEMI3D,ssSEM,Mouse S1 cortex,SNEMI3D train,1,1024 x 1024 x 100,6 x 6 x 30,104857600,Train,unused,0,train_labels.h5; overlaps AC4
+SNEMI3D,ssSEM,Mouse S1 cortex,SNEMI3D test,1,1024 x 1024 x 100,6 x 6 x 30,104857600,Test,unused,0,Same image as AC3_em
+Kasthuri,ssSEM,Mouse S1 cortex,Kasthuri cylinder (cc),1,5000 x 2900 x 300,6 x 6 x 30,4350000000,Train,unused,0,Partial 3cylneuron_v1 labels
+Kasthuri,ssSEM,Mouse S1 cortex,Kasthuri cropping (cc),1,5904 x 4816 x 1848,6 x 6 x 30,52545411072,Train,train,0,"SNEMI3D group; exclude Z [1049, 1305)"
+CREMI3D,ssTEM,Drosophila adult brain,"CREMI3D A, B",2,1250 x 1250 x 125,4 x 4 x 40,195312500,Train,train,2,
+CREMI3D,ssTEM,Drosophila adult brain,CREMI3D C,1,1250 x 1250 x 125,4 x 4 x 40,195312500,Test,val,1,
+CREMI3D,ssTEM,Drosophila adult brain,"CREMI3D A+, B+ padded",2,3072 x 3072 x 200,4 x 4 x 40,1887436800,Train,train,0,
+CREMI3D,ssTEM,Drosophila adult brain,CREMI3D C+ padded,1,3072 x 3072 x 200,4 x 4 x 40,1887436800,Test,val,0,
+MICRONS,ssTEM,Mouse visual cortex (minnie65),MICRONS training volumes,11,4096 x 4096 x 800,8 x 8 x 40,13421772800,Train,train,11,Supplied v1300 labels for all 11; source inventory listed 7 filled and 4 without labels
+MICRONS,ssTEM,Mouse visual cortex (minnie65),MICRONS x70000_y90000_z17000,1,4096 x 4096 x 800,8 x 8 x 40,13421772800,Test,val,1,Supplied v1300 labels
+FIB-SEM,FIB-SEM,Mouse cerebral cortex,jrc_mus-cortex-3/train.h5,1,6351 x 6395 x 4608,4 x 4 x 4,187152284160,,train,0,"Local Z [0, 4608)"
+FIB-SEM,FIB-SEM,Mouse cerebral cortex,jrc_mus-cortex-3/val.h5,1,6351 x 6395 x 790,4 x 4 x 4,32085569550,,val,0,"Local Z [5120, 5910)"
+FIB-SEM,FIB-SEM,Fly fan-shaped body,jrc_fly-fsb-1/train.h5,1,6144 x 6144 x 4608,4 x 4 x 4,173946175488,,train,0,"Local Z [0, 4608)"
+FIB-SEM,FIB-SEM,Fly fan-shaped body,jrc_fly-fsb-1/val.h5,1,6144 x 6144 x 1024,4 x 4 x 4,38654705664,,val,0,"Local Z [5120, 6144)"

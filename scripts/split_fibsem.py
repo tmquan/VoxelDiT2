@@ -1,9 +1,13 @@
 """Create disjoint training and validation views of a 4 nm FIB-SEM volume."""
 
+import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
 import h5py
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from voxeldit2.iso4nm.datasets import raw_spacing
 from voxeldit2.iso4nm.transforms import FINE

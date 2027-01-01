@@ -20,11 +20,13 @@ from voxeldit2.iso4nm.transforms import (
 from voxeldit2.iso4nm.transforms.degrade import DEGRADATIONS
 from voxeldit2.train import main
 
+CONFIG = "configs/iso4nm_joint_scratch.yaml"
+
 
 @pytest.mark.parametrize("side", [16, 128, 256, 320, 479, 512])
 def test_unsupported_isotropic_grids_are_rejected(side):
     with pytest.raises(ValueError, match="240 or 480"):
-        main(["fit", "-c", "configs/iso4nm_cpt.yaml", "--check", f"--model.crop={side}"])
+        main(["fit", "-c", CONFIG, "--check", f"--model.crop={side}"])
     with pytest.raises(ValueError, match="240 or 480"):
         Crops({"crop": side}, True)
 
@@ -35,7 +37,7 @@ def test_supported_grid_still_requires_whole_patches():
             [
                 "fit",
                 "-c",
-                "configs/iso4nm_cpt.yaml",
+                CONFIG,
                 "--check",
                 "--model.crop=240",
                 "--model.patch=32",
