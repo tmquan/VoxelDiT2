@@ -35,11 +35,11 @@ class VoxelDiT2Module(pl.LightningModule):
         patch: int = 16,
         patch_halo: int = 2,
         spatial_refinement: bool = True,
-        width: int = 1280,
+        width: int = 2560,
         depth: int = 32,
         heads: int = 16,
         ar: bool = True,
-        checkpointing: bool = False,
+        checkpointing: bool = True,
         seed: int = 42,
         lr: float = 1e-5,
         warmup: int = 500,
@@ -85,7 +85,6 @@ class VoxelDiT2Module(pl.LightningModule):
             depth,
             heads,
             ar,
-            checkpointing,
             patch_halo=patch_halo,
             spatial_refinement=spatial_refinement,
         )
@@ -113,11 +112,16 @@ class VoxelDiT2Module(pl.LightningModule):
         # A plain Trainer logs sampled steps; the CLI reports window means instead.
         self._interval_logging = any(isinstance(cb, JointLogging) for cb in self.trainer.callbacks)
 
+    def configure_model(self):
+        if self.hparams.checkpointing:
+            self.model.enable_gradient_checkpointing()
+
     def on_fit_start(self):
         if self.device.type == "cuda":
-            # Compile in place so parameter names and checkpoint keys stay stable.
-            for block in self.model.patch_blocks:
-                block.compile()
+            # Compiled blocks can select a different graph on replay across the three grids.
+            if not self.hparams.checkpointing:
+                for block in self.model.patch_blocks:
+                    block.compile()
             if self.model.patch_halo or self.model.refiner is not None:
                 self.model.fine_readout = torch.compile(self.model.fine_readout, dynamic=False)
 

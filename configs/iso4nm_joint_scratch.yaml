@@ -22,11 +22,11 @@ model:
   patch: 16  # token stride on each scale
   patch_halo: 2  # read and write 20³, sharing four voxels between adjacent tokens
   spatial_refinement: true
-  width: 1280
+  width: 2560  # transformer channels; the 20³ input/output windows still contain 8,000 voxels
   depth: 32
   heads: 16
   ar: true
-  checkpointing: false
+  checkpointing: true  # recompute transformer blocks during backward to save activation memory
   lr: 0.00001
   warmup: 500
   section_dropout: 0.1

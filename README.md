@@ -100,6 +100,19 @@ The peak learning rate is `1e-5` after 500 warmup steps. The supported
 precisions are `bf16-mixed` (CUDA default) and `32-true` (CPU default).
 Resampling and scoring stay in FP32.
 
+`model.width=2560` is the transformer channel count, independent of the
+8,000 voxels in each 20³ window. The 32-block model has 3.88B parameters.
+DDP replicates weights, gradients and AdamW state on every GPU (about 58 GiB
+per rank before activations and communication buffers).
+
+With `model.checkpointing=true` (default), Lightning's `configure_model()`
+wraps each transformer block for native PyTorch non-reentrant activation
+checkpointing. Backward recomputes block activations to save memory. The
+blocks run without `torch.compile` so replay uses the same operations across
+grid sizes. The fine readout still compiles on CUDA. Validation and no-gradient
+probes do not replay. `trainer.enable_checkpointing` controls **disk saves**
+independently.
+
 `data.batch_size=2` and `data.workers=24` are **per rank**. Eight GPUs at
 these defaults give 16 crops per update and 192 persistent loader processes.
 `OPENBLAS_NUM_THREADS=1` limits CPU thread pools in workers. Set
@@ -152,7 +165,7 @@ if you set an epoch limit. The learning rate holds at its final value beyond
 the original schedule. If interrupted before the first save, start in a fresh
 directory.
 
-Allow about 35 GB for checkpoints and temporary files, plus TensorBoard logs.
+At width 2,560, allow about 120 GB for checkpoints and temporary files, plus TensorBoard logs.
 Only one job can write a run directory. Keep the built-in atomic checkpoint
 writer and reserve `best.ckpt` and `last.ckpt` for it. Nonfinite loss, validation
 metrics, weights or optimizer state stop training before replacing good checkpoints.

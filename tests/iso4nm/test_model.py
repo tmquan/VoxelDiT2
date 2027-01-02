@@ -2,11 +2,13 @@
 
 import pytest
 import torch
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 
 from voxeldit2 import VoxelDiT2
 from voxeldit2.iso4nm.inference import reconstruct
 from voxeldit2.iso4nm.losses import SegmentationStats, flow_loss
-from voxeldit2.iso4nm.models.layers import rotary_grid, rotate
+from voxeldit2.iso4nm.models.layers import Block, rotary_grid, rotate
+from voxeldit2.iso4nm.modules import VoxelDiT2Module
 from voxeldit2.iso4nm.transforms import FINE, measured, observation
 
 
@@ -121,6 +123,51 @@ def test_patch_tokens_and_voxels_both_follow_zyx_order(tiny_grids):
     result = model(volume, 1.0, FINE)
     torch.testing.assert_close(embedded[0], 2 * sequence - 1)
     torch.testing.assert_close(result, 2 * volume)
+
+
+def test_lightning_checkpointing_replays_each_grid_and_preserves_joint_gradients(cfg):
+    torch.manual_seed(42)
+    cfg["model"]["depth"] = 4  # blocks on both sides of the context insertion
+    module = VoxelDiT2Module(**cfg["model"])
+    plain = VoxelDiT2Module(**cfg["model"], checkpointing=False)
+    # Exercise attention and MLP gradients past the zero-initialized residual gates.
+    with torch.no_grad():
+        for block in module.model.patch_blocks:
+            block.adaLN_modulation[-1].weight.normal_(std=0.05)
+    calls = []
+    module.model.patch_blocks[0].register_forward_pre_hook(
+        lambda _, args: calls.append(args[0].shape[:2])
+    )
+    module.configure_model()
+    module.configure_model()
+    plain.configure_model()
+    assert all(isinstance(b, CheckpointWrapper) for b in module.model.patch_blocks)
+    assert all(isinstance(b, Block) for b in plain.model.patch_blocks)
+    plain.load_state_dict(module.state_dict(), strict=True)
+    x = torch.rand(2, 1, 16, 16, 16)
+
+    def run(model):
+        image, logits = model(x, 1, FINE, return_segmentation=True)
+        (image.mean() + logits.square().mean()).backward()
+        return image.detach(), logits.detach(), [p.grad for p in model.parameters()]
+
+    with torch.inference_mode():
+        module.eval()(x[:1], 1, FINE)
+    checkpointed = run(module.train())
+    assert calls == [(1, 1), (1, 8), (1, 64), (2, 1), (2, 8), (2, 64), (2, 64), (2, 8), (2, 1)]
+    assert all(g is not None for g in checkpointed[2])
+    assert module.model.patch_blocks[0].attn.qkv.weight.grad.abs().sum() > 0
+    torch.testing.assert_close(run(plain), checkpointed)
+
+
+def test_cuda_fit_keeps_checkpoint_replay_outside_compile(cfg, monkeypatch):
+    module = VoxelDiT2Module(**cfg["model"])
+    module.configure_model()
+    compiled = []
+    monkeypatch.setattr(VoxelDiT2Module, "device", torch.device("cuda"))
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(fn) or fn)
+    module.on_fit_start()
+    assert compiled == [module.model.fine_readout]
 
 
 @pytest.mark.parametrize(

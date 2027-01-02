@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
-from torch.utils.checkpoint import checkpoint
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from ..transforms import validate_grid
 from .layers import Block, head_width, rotary_grid
@@ -99,13 +99,14 @@ class VoxelDiT2(nn.Module):
         self.window = patch + 2 * patch_halo
         self.head_dim = head_width(width, heads)
         self.ar = ar
-        self.checkpointing = checkpointing
         self.embed = nn.Linear(self.window**3, width)
         self.time = nn.Sequential(nn.Linear(256, width), nn.SiLU(), nn.Linear(width, width))
         self.geometry = nn.Linear(4, width, bias=False)
         self.null = nn.Parameter(torch.zeros(1, width))
         self.context = nn.Parameter(torch.randn(1, 32, width) * 0.02)
         self.patch_blocks = nn.ModuleList(Block(width, heads) for _ in range(depth))
+        if checkpointing:
+            self.enable_gradient_checkpointing()
         self.norm = nn.RMSNorm(width, eps=1e-6)
         self.mod = nn.Linear(width, 2 * width)
         self.out = nn.Linear(width, self.window**3)
@@ -117,6 +118,12 @@ class VoxelDiT2(nn.Module):
             nn.init.zeros_(layer.weight)
             if layer.bias is not None:
                 nn.init.zeros_(layer.bias)
+
+    def enable_gradient_checkpointing(self):
+        # Lightning can call configure_model more than once on the same instance.
+        for i, block in enumerate(self.patch_blocks):
+            if isinstance(block, Block):
+                self.patch_blocks[i] = checkpoint_wrapper(block)
 
     def fine_readout(self, patches, grid, side):
         field = _assemble(patches, grid, self.window, self.patch_halo, side)
@@ -147,10 +154,7 @@ class VoxelDiT2(nn.Module):
                 extra = self.context + rearrange(context, "batch dim -> batch 1 dim")
                 tokens = torch.cat([extra.to(tokens.dtype), tokens], dim=1)
                 rotations = F.pad(rotations, (0, 0, extra.size(1), 0), value=1)
-            if self.training and self.checkpointing:
-                tokens = checkpoint(block, tokens, condition, rotations, use_reentrant=False)
-            else:
-                tokens = block(tokens, condition, rotations)
+            tokens = block(tokens, condition, rotations)
         shift, scale = self.mod(F.silu(condition)).chunk(2, -1)
         patch_tokens = tokens[:, self.context.size(1) :]
         features = self.norm(patch_tokens) * (1 + scale) + shift

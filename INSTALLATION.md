@@ -4,8 +4,9 @@ Run these commands from the project root in Bash or Fish 4. No editable install 
 The tested platform is Linux x86-64, Python 3.15.3 and PyTorch 2.15.0+cu134.
 For GPU training, use a CUDA 13.4 compatible driver and GPUs with BF16 support.
 The full 480³, batch-2 configuration was tested on GPUs with 248 GiB each.
-Each GPU must fit its own batch.
-For smaller GPUs, try `--model.checkpointing=true`, `--data.batch_size=1` or `--model.crop=240`.
+Gradient checkpointing is enabled by default. Each DDP rank still needs the full model
+and optimizer state. For smaller GPUs, try `--data.batch_size=1` or `--model.crop=240`
+for activations, or reduce `--model.width` for a smaller model on a fresh run.
 The output filesystem must support file locking and hard links.
 
 ## Install the runtime
